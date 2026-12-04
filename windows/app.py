@@ -61,7 +61,14 @@ MOD_ALT = 0x0001
 MOD_CONTROL = 0x0002
 MOD_SHIFT = 0x0004
 MOD_WIN = 0x0008
+MOD_NOREPEAT = 0x4000
 VK_SPACE = 0x20
+VK_MENU = 0x12
+VK_CONTROL = 0x11
+VK_LMENU = 0xA4
+VK_RMENU = 0xA5
+VK_LWIN = 0x5B
+VK_RWIN = 0x5C
 CHECK_WORDS = "alpha bravo"
 
 _checked_commit: str | None = None
@@ -516,14 +523,32 @@ def paste_text(text: str, widget: QPlainTextEdit | None = None) -> None:
     QTimer.singleShot(350, later)
 
 
-def parse_hotkey(spec: str) -> tuple[int, int]:
+def parse_hotkey(spec: str) -> tuple[int, int, str | None]:
+    """Return RegisterHotKey mods, virtual key, and alt side.
+
+    alt side is "right", "left", or None for either Alt. A side needs a
+    low-level hook. RegisterHotKey cannot tell left Alt from right Alt.
+    """
     mods = 0
     key = None
+    side = None
     for part in spec.lower().split("+"):
         part = part.strip()
         if not part:
             continue
-        if part in ("alt", "opt", "option"):
+        if part in ("ralt", "ropt", "roption"):
+            if side not in (None, "right"):
+                raise ValueError(f"bad hotkey {spec!r}")
+            mods |= MOD_ALT
+            side = "right"
+        elif part in ("lalt", "lopt", "loption"):
+            if side not in (None, "left"):
+                raise ValueError(f"bad hotkey {spec!r}")
+            mods |= MOD_ALT
+            side = "left"
+        elif part in ("alt", "opt", "option"):
+            if side is not None:
+                raise ValueError(f"bad hotkey {spec!r}")
             mods |= MOD_ALT
         elif part in ("ctrl", "control"):
             mods |= MOD_CONTROL
@@ -543,29 +568,65 @@ def parse_hotkey(spec: str) -> tuple[int, int]:
         vk = ord(key.upper())
     else:
         raise ValueError(f"bad hotkey {spec!r}")
-    return mods, vk
+    return mods, vk, side
+
+
+def option_space(vk: int, alt: bool, win: bool, ctrl: bool) -> bool:
+    """Alt+Space. That chord opens the window menu (Minimize, Close) if nothing eats it.
+
+    Win+Space stays the Omarchy menu. Ctrl+Alt+Space stays Flow Launcher.
+    """
+    return vk == VK_SPACE and alt and not win and not ctrl
 
 
 class HotkeyThread(threading.Thread):
-    """Windows RegisterHotKey. Not started on macOS, and never started by --check."""
+    """Listen for the record chord. Not started on macOS, and never by --check.
+
+    Option+Space uses a low-level hook so the window menu does not open.
+    Win+Space is not taken. Any other chord uses RegisterHotKey.
+    """
 
     def __init__(self, spec: str, callback):
         super().__init__(name="whisper-hotkey", daemon=True)
-        self.mods, self.vk = parse_hotkey(spec)
+        self.mods, self.vk, self.alt_side = parse_hotkey(spec)
         self.callback = callback
         self._stop = threading.Event()
+        self._space_down = False
+        self._hook = None
+        self._hook_proc = None
 
     def run(self):
         if sys.platform != "win32":
             return
+        # Plain Option+Space is the window menu unless RegisterHotKey eats it.
+        if self.vk == VK_SPACE and self.mods == MOD_ALT and self.alt_side is None:
+            if self._run_register():
+                return
+            self._run_side_hook()
+            return
+        if self.alt_side == "left":
+            print("left Option+Space is not a Whisper chord", file=sys.stderr)
+            return
+        if self.alt_side == "right":
+            self._run_side_hook()
+        else:
+            self._run_register()
+
+    def _run_register(self) -> bool:
         import ctypes
         from ctypes import wintypes
 
         user32 = ctypes.windll.user32
+        user32.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
+        user32.RegisterHotKey.restype = wintypes.BOOL
+        user32.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.UnregisterHotKey.restype = wintypes.BOOL
         hotkey_id = 1
-        if not user32.RegisterHotKey(None, hotkey_id, self.mods, self.vk):
-            print("RegisterHotKey failed", file=sys.stderr)
-            return
+        mods = self.mods | MOD_NOREPEAT
+        if not user32.RegisterHotKey(None, hotkey_id, mods, self.vk):
+            err = ctypes.get_last_error()
+            print(f"RegisterHotKey failed ({err})", file=sys.stderr)
+            return False
         msg = wintypes.MSG()
         try:
             while not self._stop.is_set():
@@ -576,6 +637,86 @@ class HotkeyThread(threading.Thread):
                     self.callback()
         finally:
             user32.UnregisterHotKey(None, hotkey_id)
+        return True
+
+    def _run_side_hook(self):
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        WH_KEYBOARD_LL = 13
+        WM_KEYDOWN = 0x0100
+        WM_KEYUP = 0x0101
+        WM_SYSKEYDOWN = 0x0104
+        WM_SYSKEYUP = 0x0105
+        LLKHF_UP = 0x80
+
+        class KBDLLHOOKSTRUCT(ctypes.Structure):
+            _fields_ = [
+                ("vkCode", wintypes.DWORD),
+                ("scanCode", wintypes.DWORD),
+                ("flags", wintypes.DWORD),
+                ("time", wintypes.DWORD),
+                ("dwExtraInfo", ctypes.c_size_t),
+            ]
+
+        LRESULT = ctypes.c_ssize_t
+        HOOKPROC = ctypes.WINFUNCTYPE(LRESULT, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+        user32.SetWindowsHookExW.argtypes = [
+            ctypes.c_int, HOOKPROC, wintypes.HINSTANCE, wintypes.DWORD,
+        ]
+        user32.SetWindowsHookExW.restype = wintypes.HHOOK
+        user32.CallNextHookEx.argtypes = [
+            wintypes.HHOOK, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM,
+        ]
+        user32.CallNextHookEx.restype = LRESULT
+        user32.UnhookWindowsHookEx.argtypes = [wintypes.HHOOK]
+        user32.UnhookWindowsHookEx.restype = wintypes.BOOL
+        user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+        user32.GetAsyncKeyState.restype = ctypes.c_short
+
+        def held(vk: int) -> bool:
+            return bool(user32.GetAsyncKeyState(vk) & 0x8000)
+
+        def proc(nCode, wParam, lParam):
+            if nCode == 0 and wParam in (WM_KEYDOWN, WM_SYSKEYDOWN, WM_KEYUP, WM_SYSKEYUP):
+                kb = ctypes.cast(lParam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
+                if kb.vkCode == VK_SPACE and self.alt_side in ("right", None):
+                    up = bool(kb.flags & LLKHF_UP)
+                    alt_down = bool(kb.flags & 0x20) or held(VK_MENU) or held(VK_LMENU) or held(VK_RMENU)
+                    if self.alt_side == "right":
+                        alt_down = held(VK_RMENU) and not held(VK_LMENU)
+                    match = option_space(
+                        VK_SPACE,
+                        alt_down,
+                        held(VK_LWIN) or held(VK_RWIN),
+                        held(VK_CONTROL),
+                    )
+                    if up:
+                        if self._space_down:
+                            self._space_down = False
+                            return 1
+                    elif match:
+                        if not self._space_down:
+                            self._space_down = True
+                            self.callback()
+                        return 1
+            return user32.CallNextHookEx(None, nCode, wParam, lParam)
+
+        self._hook_proc = HOOKPROC(proc)
+        self._hook = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._hook_proc, None, 0)
+        if not self._hook:
+            print("keyboard hook failed", file=sys.stderr)
+            return
+        msg = wintypes.MSG()
+        try:
+            while not self._stop.is_set():
+                rc = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
+                if rc in (0, -1):
+                    break
+        finally:
+            user32.UnhookWindowsHookEx(self._hook)
+            self._hook = None
 
     def stop(self):
         self._stop.set()
@@ -817,9 +958,18 @@ def run_check() -> int:
     app.setQuitOnLastWindowClosed(False)
     hide_dock_icon()
     settings = load_settings()
-    mods, vk = parse_hotkey(str(settings["recordHotkey"]))
-    if (mods, vk) != (MOD_ALT, VK_SPACE) and settings["recordHotkey"] == DEFAULTS["recordHotkey"]:
-        print(f"HOTKEY FAIL: {settings['recordHotkey']!r} parsed as {(mods, vk)}", file=sys.stderr)
+    mods, vk, side = parse_hotkey(str(settings["recordHotkey"]))
+    if settings["recordHotkey"] == DEFAULTS["recordHotkey"] and (mods, vk, side) != (MOD_ALT, VK_SPACE, None):
+        print(f"HOTKEY FAIL: {settings['recordHotkey']!r} parsed as {(mods, vk, side)}", file=sys.stderr)
+        return 1
+    if parse_hotkey("ropt+space")[2] != "right" or parse_hotkey("lopt+space")[2] != "left":
+        print("HOTKEY FAIL: Option side parsed wrong", file=sys.stderr)
+        return 1
+    if not option_space(VK_SPACE, True, False, False):
+        print("HOTKEY FAIL: Option+Space did not match", file=sys.stderr)
+        return 1
+    if option_space(VK_SPACE, True, True, False) or option_space(VK_SPACE, True, False, True):
+        print("HOTKEY FAIL: Win+Space or Ctrl+Alt+Space was taken", file=sys.stderr)
         return 1
 
     tag = read_pin()
