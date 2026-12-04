@@ -37,7 +37,7 @@ macOS 15 or later, so skip that trick.)
 ## Requirements
 
 An Apple Silicon Mac on macOS 14 or later. First launch downloads the speech
-model (about 460 MB) on its own; the menu bar shows progress. Your first
+model (about 595 MB) on its own; the menu bar shows progress. Your first
 meeting downloads the summary engine and Llama 3.2 3B (about 2 GB). Nothing
 else to install. Everything runs on the Mac, nothing is uploaded.
 
@@ -57,8 +57,9 @@ Change the keys in Settings → Configuration, or in `~/.config/whisper/config.j
 Grant the two permissions macOS asks for: **Accessibility** (hear the hotkey,
 press ⌘V for you) and **Microphone**.
 
-Transcription is NVIDIA Parakeet TDT v3 running locally through FluidAudio on
-the Apple Neural Engine. Audio stays in RAM and is never written to disk.
+Transcription is NVIDIA Parakeet Ultra running locally through FluidAudio on
+the Apple Neural Engine. If Ultra fails to load, it uses Parakeet TDT v3.
+Audio stays in RAM and is never written to disk.
 
 ## Meetings
 
@@ -79,12 +80,13 @@ report opens as a Postit sticky. Notes and the audio land in `~/Debrief`
 | Summary engine (llama-server) | `~/.config/whisper/llama` |
 | Llama 3.2 3B model | `~/.config/whisper/models` |
 | Cleanup-mode LLM | `~/.config/whisper/.env` - local Ollama or xAI Grok |
-| Vocabulary | `~/.config/whisper/vocabulary.txt` - words Parakeet should favor (off by default) |
+| Vocabulary | `~/.config/whisper/vocabulary.txt` - words Parakeet should favor, one per line. Off until `hotwordsScore` in config.json is above 0 |
 | Replacements | `~/.config/whisper/replacements.txt` - `heard -> wanted`, whole words |
 
 Replacements take effect the next time the Settings window is focused. They are plain find-and-replace,
 case-insensitive on the left, exact on the right, so `vortex cfd -> VortexCFD`
-does not need an LLM. `vocabulary.txt` is unused for now.
+does not need an LLM. `vocabulary.txt` is read only when `hotwordsScore` is above 0.
+A term is swapped in only when the audio is already close to it.
 
 **History…** in the menu bar opens the history window. The dropdown also picks the microphone and the mode used by **Toggle Recording**.
 

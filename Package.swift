@@ -8,7 +8,7 @@ let package = Package(
         .executable(name: "Whisper", targets: ["Whisper"])
     ],
     dependencies: [
-        .package(url: "https://github.com/FluidInference/FluidAudio.git", from: "0.15.7", traits: [])
+        .package(url: "https://github.com/FluidInference/FluidAudio.git", from: "0.18.5", traits: ["NemoTextProcessing"])
     ],
     targets: [
         .executableTarget(

@@ -55,6 +55,12 @@ struct Config: Codable {
         return s.isEmpty ? "ropt+p" : s
     }
 
+    /// Terms to boost, or none. Nil or a score at or below 0 leaves CTC unloaded.
+    func boostingTerms() -> [String] {
+        guard let score = hotwordsScore, score > 0 else { return [] }
+        return Self.lines(of: Self.vocabularyFile)
+    }
+
     static var defaults: Config {
         Config(
             modelPath: modelsDir.appendingPathComponent("ggml-base.en.bin").path,
@@ -120,7 +126,7 @@ struct Config: Codable {
         let templates = [
             (vocabularyFile, """
             # Words Parakeet should lean toward when unsure. One per line.
-            # Unused until FluidAudio vocabulary boosting is wired. See README.
+            # Off until hotwordsScore in config.json is a number above 0.
             Whisper
 
             """),
@@ -285,6 +291,31 @@ struct Hotkey {
         guard f.intersection(Hotkey.modifierMask) == flags else { return false }
         return f.rawValue & deviceBits == deviceBits
     }
+
+    /// Shortcut column on the status menu. AppKit draws one ⌥ for either side,
+    /// so `ropt+p` shows as ⌥P. This does not change which key the event tap
+    /// swallows: that still requires the saved side. The item is not on the
+    /// main menu, so the label does not take the key while you are typing.
+    func menuEquivalent() -> (key: String, mask: NSEvent.ModifierFlags)? {
+        guard let code = keyCode else { return nil }
+        let key: String
+        switch code {
+        case 49: key = " "
+        case 36: key = "\r"
+        case 48: key = "\t"
+        case 53: key = "\u{1b}"
+        case 51: key = "\u{8}"
+        default:
+            guard let name = Self.namesByCode[code], name.count == 1 else { return nil }
+            key = name
+        }
+        var mask: NSEvent.ModifierFlags = []
+        if flags.contains(.maskCommand) { mask.insert(.command) }
+        if flags.contains(.maskAlternate) { mask.insert(.option) }
+        if flags.contains(.maskShift) { mask.insert(.shift) }
+        if flags.contains(.maskControl) { mask.insert(.control) }
+        return (key, mask)
+    }
 }
 
 // MARK: - State
@@ -436,6 +467,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         _ = run("/usr/bin/pkill", ["-f", "whisper-server.*--port \(cfg.serverPort)"])
         if cfg.engineName == "parakeet" {
             parakeet.latinOnly = ParakeetEngine.usesLatinScript(cfg.language)
+            parakeet.setVocabulary(cfg.boostingTerms())
             parakeet.start()
             return
         }
@@ -900,7 +932,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         let tAsr = CFAbsoluteTimeGetCurrent()
-        text = Numbers.digitize(text)   // "twenty five" -> "25" on every take
+        text = Numbers.written(text)   // "twenty five" -> "25" on every take
         if inMeeting {
             guard meetingActive, meetingGen == expectedMeetingGen else { return }
             finishMeeting(samples: samples, text: text, seconds: seconds, expectedGen: expectedMeetingGen)
@@ -915,7 +947,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
 
-        if mode == .cleanup, let cleaned = cleanup(text) { text = Numbers.digitize(cleaned) }
+        if mode == .cleanup, let cleaned = cleanup(text) { text = Numbers.written(cleaned) }
         text = Config.applyReplacements(replacements, to: text)
 
         pasted = true
@@ -1256,6 +1288,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if case .transcribing = state { toggle.isEnabled = false }
         let last = menu.addItem(withTitle: "Paste Last", action: #selector(pasteMostRecent), keyEquivalent: "")
         last.target = self
+        // Set the mask after the key. Setting the key resets the mask to Command.
+        if let hk = pasteLastHK, let eq = hk.menuEquivalent() {
+            last.keyEquivalent = eq.key
+            last.keyEquivalentModifierMask = eq.mask
+        }
         if case .idle = state, let text = history.first?.text, !text.isEmpty {
             last.isEnabled = true
         } else {
@@ -1397,6 +1434,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         cfg = Config.load()
         replacements = Config.loadReplacements()
         parakeet.latinOnly = ParakeetEngine.usesLatinScript(cfg.language)
+        parakeet.setVocabulary(cfg.boostingTerms())
         if let r = Hotkey.parse(cfg.recordHotkey) { recordHK = r }
         if let c = Hotkey.parse(cfg.cleanupHotkey) { cleanupHK = c }
         pasteLastHK = Hotkey.parse(cfg.pasteLastChord) ?? Hotkey.parse("ropt+p")
@@ -1552,6 +1590,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func reloadConfig() {
         cfg = Config.load()
         replacements = Config.loadReplacements()
+        parakeet.setVocabulary(cfg.boostingTerms())
         if let r = Hotkey.parse(cfg.recordHotkey) { recordHK = r }
         if let c = Hotkey.parse(cfg.cleanupHotkey) { cleanupHK = c }
         pasteLastHK = Hotkey.parse(cfg.pasteLastChord) ?? Hotkey.parse("ropt+p")
@@ -1648,6 +1687,14 @@ if let i = CommandLine.arguments.firstIndex(of: "--ensure-llm") {
         print("failed: \(msg)")
         exit(1)
     }
+}
+
+// Headless grammar check: no mic, no Parakeet, no paste.
+if CommandLine.arguments.contains("--written") {
+    while let line = readLine(strippingNewline: true) {
+        print(Numbers.written(line))
+    }
+    exit(0)
 }
 
 if CommandLine.arguments.contains("--transcribe") || CommandLine.arguments.contains("--ensure") {

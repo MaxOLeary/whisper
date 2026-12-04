@@ -1,0 +1,9 @@
+# NeMo TextNormalizer.normalizeSentence(smallNumbersAsWords: true) on 2026-12-02.
+# Not wired. The last line shows why.
+test at gmail dot com
+$25
+3.5 percent
+no one knows
+on the dot
+ages 3 to 5
+I'll see you at the hangar on the ., .

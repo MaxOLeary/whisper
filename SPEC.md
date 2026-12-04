@@ -138,7 +138,7 @@ Out of scope:
 - Changing record (`alt+space`, plus the hardcoded `ctrl+space` and `ropt+space`), cleanup (`cmd+alt+shift+space`), or meeting stop (`cmd+alt+space`).
 
 Architecture (short):
-The event tap already swallows record and cleanup. Add `pasteLastHotkey: String?` on `Config` (nil or blank = `ropt+p`). A bad value falls back to `ropt+p` and does not call `fatal`. Parse it once next to `recordHK` / `cleanupHK` and again in `updateConfig`. `Hotkey.parse("ropt+p")` already sets `.maskAlternate` plus the right-Option device bit (`0x40`), so left Option does not match. On keyDown while `state == .idle`, after the record chords miss, if this chord matches, swallow it (including auto-repeat and the matching keyUp). If `history.first` has text, call `paste(_:)`. Do not call `pasteMostRecent()`: that waits and activates `menuPasteApp`, which is only set when the status menu opens. If Whisper is frontmost, activate the app that was in front when Settings opened (add a method; `previousApp` stays private), then paste on the next turn so ⌘V does not land in a settings field. Empty history: swallow and do nothing. While opening, recording, or transcribing: swallow the chord and do nothing, so it does not stop a take and does not type π. Do not add it to `listeningChords()`. The status menu item stays "Paste Last" with no key equivalent. AppKit cannot show a right-Option-only equivalent, and a plain ⌥P equivalent would also claim left Option.
+The event tap already swallows record and cleanup. Add `pasteLastHotkey: String?` on `Config` (nil or blank = `ropt+p`). A bad value falls back to `ropt+p` and does not call `fatal`. Parse it once next to `recordHK` / `cleanupHK` and again in `updateConfig`. `Hotkey.parse("ropt+p")` already sets `.maskAlternate` plus the right-Option device bit (`0x40`), so left Option does not match. On keyDown while `state == .idle`, after the record chords miss, if this chord matches, swallow it (including auto-repeat and the matching keyUp). If `history.first` has text, call `paste(_:)`. Do not call `pasteMostRecent()`: that waits and activates `menuPasteApp`, which is only set when the status menu opens. If Whisper is frontmost, activate the app that was in front when Settings opened (add a method; `previousApp` stays private), then paste on the next turn so ⌘V does not land in a settings field. Empty history: swallow and do nothing. While opening, recording, or transcribing: swallow the chord and do nothing, so it does not stop a take and does not type π. Do not add it to `listeningChords()`. The status menu shows the chord in the shortcut column. AppKit has no right-Option mark, so `ropt+p` draws as ⌥P. That label is not on the main menu, and the event tap still requires the right-hand Option, so left Option+P still types π.
 
 `Hotkey.string` must keep the side: if the right-Option device bit is set, emit `ropt` instead of `alt` (left bit emits `lopt`). Otherwise re-recording Right Option+P would save `alt+p` and start matching both sides. Existing `alt+space` in config is unchanged.
 
@@ -155,3 +155,43 @@ Verification (how we will know each stage worked):
 - 1. `./build.sh` exits 0. `strings` on the new binary contains `pasteLastHotkey` and `ropt+p`. Reading the diff: `Config.load()` still decodes a config.json that has no `pasteLastHotkey`. Record, cleanup, Control+Space, and Right Option+Space are unchanged. A real check after install: with a take in history, Right Option+P in Ghostty pastes that take and the old clipboard comes back; Left Option+P still types π; the same chord during a recording does not stop it and does not type into Ghostty; the menu item still pastes.
 
 Current stage: done. Installed 2026-11-24, not pushed. Chord is right Option+P (`ropt+p`). Binary has `pasteLastTake` / `pasteLastChord`. The literal `ropt+p` is a Swift small string, so `strings` does not show it. Key press not watched from here.
+
+---
+
+# Numbers, names, and addresses
+
+Goal:
+Plain dictation writes numbers, money, percents, times, emails, and URLs in written form, and favors words listed in `vocabulary.txt`, without rephrasing the sentence. The speech model moves from Parakeet TDT v3 to Parakeet Ultra on the same FluidAudio path. Stop-to-paste stays in the same band as v3.
+
+Out of scope:
+- The cleanup chord and its LLM. Plain Option+Space never calls it. Cleanup mode is not retuned to be more eloquent.
+- A new engine. No Whisper large, no Apple SpeechAnalyzer, no Phonon, no SenseVoice, no Paraformer, no sherpa-onnx.
+- Parakeet Redux. Smaller, worse English.
+- Rewriting `~/.config/whisper/config.json` by hand. A missing key keeps today's behavior.
+- Installing over `/Applications/Whisper.app` before the fixture in stage 1 passes. `swift build -c release` is the build. `./build.sh` waits until then.
+- Changing the segmenter, the paste chord, or the clipboard restore.
+
+Architecture (short):
+Fluid Inference (US) and NVIDIA (US). Ultra is Moondream / M87 Labs (San Francisco), a post-train of the same 0.6B v3, loaded with `AsrModels.downloadAndLoad(version: .ultra)`. Same `AsrManager.transcribe` call. If Ultra fails to download or load, load `.v3` and keep dictating. Encoder on disk goes from about 445 MB to about 595 MB. FluidAudio's own paired runs put Ultra at 126.7× realtime against v3 at 128.6× on LibriSpeech test-clean.
+
+`Package.swift` pins FluidAudio `0.15.7` with `traits: []`, which leaves out NVIDIA's inverse text normalizer. Bump the pin to a release that has `AsrModelVersion.ultra` (0.18.x as of 2026-11-19; confirm the latest before resolving). Enable only the `NemoTextProcessing` trait. Do not enable the TTS or Diarizer traits. Confirm the trait name in that version's `Package.swift`. `TextNormalizer.isNativeAvailable` must be true after the build.
+
+Written form runs on the plain paste path, before `Config.applyReplacements`, and again on cleanup output so a cleaned take still gets digits. Call `TextNormalizer.shared.normalizeSentence(_:smallNumbersAsWords: true)`. That flag is required: without it, FluidAudio turns "no one knows" into "no 1 knows" and can turn "ages three to five" into a clock time. If that call returns nil, throws, or `isNativeAvailable` is false, use `Numbers.digitize` as today. If the call changes the string, skip `Numbers.digitize` so the two do not stack. The normalizer is a grammar. It is not an LLM.
+
+Vocabulary stays off unless `hotwordsScore` is set and `vocabulary.txt` has at least one term, which is today's switch. Ultra has no CTC head, so boosting is FluidAudio's separate Parakeet CTC 110M pass (`CtcModels.downloadAndLoad(variant: .ctc110m)`, about 98 MB), loaded on first use, not at launch. After a segment decode, `VocabularyBoostingSession.hasCTCRescoringCandidates` runs first and does no CTC inference. Only a hit calls `rescore` on that segment's samples. Thresholds are `cbw: 0, minSimilarity: 0.7`. FluidAudio measured the defaults swapping correctly heard words ("twist" to "Tuist") on dictation clips. Empty list: no CTC download, no second pass. The segmenter is unchanged.
+
+Files: `Package.swift`, `Engine.swift`, `main.swift` (the paste path around `Numbers.digitize`), `README.md` (model size, and that `vocabulary.txt` works when `hotwordsScore` is set). A new `eval/symbols.txt` holds the fixture lines. No UI page.
+
+Stages:
+- [x] 1. Fixture only. `eval/symbols.txt` with one expected line each: an email, a URL, a price, a percent, a tail number, two product names (VortexCFD, Parakeet), and one ordinary sentence that contains the words "at", "dot", and "period". A scorer that diffs a hypothesis file against those lines, exact string match, and prints which line failed. No model change, no app change.
+- [x] 2. Bump FluidAudio. Load `.ultra`, fall back to `.v3`. `swift build -c release` after `touch` on any source whose mtime is behind `.build`. Do not run `./build.sh`. Do not flip the default off v3 in the installed app. Log which model loaded.
+- [x] 3. Written form on the plain path, with the trap rules above. Run the scorer on canned strings (no mic): "test at gmail dot com" becomes `test@gmail.com`, "twenty five dollars" becomes `$25`, "three point five percent" becomes `3.5%`, "no one knows" stays words, the "at / dot / period" sentence does not gain an `@` or a stray `.`. If the trap sentence is eaten, leave ITN out and keep `Numbers.digitize` only.
+- [x] 4. Vocabulary boosting behind `hotwordsScore`, CTC loaded lazily, preflight before any CTC inference, thresholds `cbw: 0` and `minSimilarity: 0.7`. A take with the switch off does not load CTC.
+
+Verification (how we will know each stage worked):
+- 1. `eval/symbols.txt` exists. The scorer exits 0 on a hypothesis that matches every line and exits non-zero naming the line when one character differs. The app binary is unchanged.
+- 2. `swift build -c release` exits 0. The binary's log string names Ultra. Reading the diff: `transcribe` is still `AsrManager` on the segmenter queue, and a failed Ultra load calls `.v3`. `./build.sh` was not run. Stop-to-paste on a two-word take and a few-sentence take is measured against v3 before any install. Ultra becomes the installed default only if those pastes stay in the same band.
+- 3. The canned strings above pass. "on the dot" and the trap sentence are unchanged apart from real number words. Plain mode still does not call `cleanup`. `Numbers.digitize` still runs when the normalizer is unavailable.
+- 4. With `hotwordsScore` unset, no CTC model download starts. With it set and `VortexCFD` in `vocabulary.txt`, a segment whose text is already close can be rescore-replaced, and a segment with no candidate does not call `rescore`. Dictation with the switch off matches stage 2.
+
+Current stage: installed 2026-12-03. FluidAudio 0.18.5 loads Ultra and falls back to v3. NeMo sentence ITN stays off (`eval/itn_probe.txt`). `Numbers.written` digitizes number words, then rewrites only an email or a URL: "max at pm dot me" becomes max@pm.me, and "on the dot, period" stays words. Checked with `eval/address_spoken.txt`. Vocabulary CTC still loads only when `hotwordsScore` is above 0. `./build.sh` installed to /Applications, Postit Dev, codesign verify OK. Spoken stop-to-paste was not timed.

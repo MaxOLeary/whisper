@@ -13,6 +13,13 @@ import Foundation
 /// ("one percent"), after a label ("step one"), or beside another number
 /// ("one or two"). Every other number word converts.
 enum Numbers {
+    /// Number words become digits, then a spoken email or URL is written as
+    /// one. Anything that is not an address is left alone, including
+    /// "on the dot" and "period".
+    static func written(_ text: String) -> String {
+        addresses(digitize(text))
+    }
+
     static func digitize(_ text: String) -> String {
         guard !text.isEmpty else { return text }
         let words = tokenize(text)
@@ -272,5 +279,229 @@ enum Numbers {
         if let next, joiners.contains(next), i + 2 < words.count, isNumberWord(words[i + 2].text) { return true }
         if let prev, joiners.contains(prev), i >= 2, isNumberWord(words[i - 2].text) { return true }
         return false
+    }
+
+    // MARK: Addresses
+
+    /// "test at gmail dot com" -> test@gmail.com. "https colon slash slash
+    /// olearyaero dot com" -> https://olearyaero.com. A bare "nytimes dot com"
+    /// becomes nytimes.com. "on the dot" has no top-level domain, so it stays.
+    private static func addresses(_ text: String) -> String {
+        let words = tokenize(text)
+        guard !words.isEmpty else { return text }
+        var out = ""
+        var cursor = text.startIndex
+        var i = 0
+        while i < words.count {
+            guard let span = addressSpan(words, from: i) else { i += 1; continue }
+            let first = words[i]
+            let last = words[span.end - 1]
+            out += text[cursor..<first.range.lowerBound]
+            out += span.rendered
+            cursor = last.range.upperBound
+            i = span.end
+        }
+        out += text[cursor...]
+        return out
+    }
+
+    private struct Span {
+        let end: Int
+        let rendered: String
+    }
+
+    /// Spoken symbol inside an address. "dot" in a domain is handled apart
+    /// from this, because a domain is labels joined by dots.
+    private static let symbols: [String: String] = [
+        "dot": ".", "underscore": "_", "dash": "-", "hyphen": "-", "plus": "+"
+    ]
+    /// After "at", these are real address endings, including short ones
+    /// ("pm dot me"). A bare domain does not use this set.
+    private static let emailTlds: Set<String> = [
+        "com", "org", "net", "edu", "gov", "mil", "io", "ai", "app", "dev", "me",
+        "co", "uk", "us", "ca", "de", "fr", "au", "nz", "info", "biz", "xyz",
+        "email", "cloud", "design", "studio", "aero", "tech", "tv", "fm"
+    ]
+    /// Bare "word dot word" only when the ending is obviously a site.
+    /// "in", "me", "it", "be" are also English, so they are not in here.
+    private static let bareTlds: Set<String> = [
+        "com", "org", "net", "edu", "gov", "io", "ai", "app", "dev", "co", "uk",
+        "info", "email", "cloud", "aero", "tech", "xyz", "design", "studio"
+    ]
+    /// First word of a bare domain, or a path piece. Stops "the dot com"
+    /// and "slash the".
+    private static let addressStop: Set<String> = [
+        "the", "a", "an", "on", "at", "to", "for", "and", "or", "of", "in",
+        "i", "you", "we", "it", "my", "me", "is", "was", "be", "am", "as", "if",
+        "so", "up", "by", "no", "do", "send", "this", "that", "email", "please",
+        "hey", "hi", "from", "it's", "its"
+    ]
+
+    private static func addressSpan(_ words: [Word], from i: Int) -> Span? {
+        if let span = parseScheme(words, from: i) { return span }
+        if let span = parseWww(words, from: i) { return span }
+        if let span = parseEmail(words, from: i) { return span }
+        return parseBare(words, from: i)
+    }
+
+    /// Words in one spoken address sit on single spaces.
+    private static func adjacent(_ words: [Word], _ i: Int) -> Bool {
+        i > 0 && words[i].gapBefore == " "
+    }
+
+    private static func isLabel(_ w: String) -> Bool {
+        let core = w.replacingOccurrences(of: "'", with: "")
+        return !core.isEmpty && core.allSatisfy { $0.isLetter || $0.isNumber } && symbols[w] == nil
+    }
+
+    /// Drop the apostrophe in O'Leary so the address is oleary, not o'leary.
+    private static func clean(_ w: String) -> String {
+        w.replacingOccurrences(of: "'", with: "")
+    }
+
+    /// A name word before "at". Not "to", "the", or "email".
+    private static func isNamePiece(_ words: [Word], _ i: Int) -> Bool {
+        let w = words[i].text
+        return isLabel(w) && !addressStop.contains(w)
+    }
+
+    /// The next name word belongs to the same local part. A missing space
+    /// still joins a number, so O'Leary22 stays one piece.
+    private static func nameContinues(_ words: [Word], _ i: Int) -> Bool {
+        guard i > 0 else { return false }
+        let gap = words[i].gapBefore
+        if gap == " " { return true }
+        if gap == "" {
+            let prevNum = words[i - 1].text.last?.isNumber == true
+            let curNum = words[i].text.first?.isNumber == true
+            return prevNum != curNum
+        }
+        return false
+    }
+
+    /// The next domain label, whether the dot was spoken or already written.
+    private static func dottedLabel(_ words: [Word], after j: Int) -> Int? {
+        let spoken = j + 1
+        if spoken + 1 < words.count && adjacent(words, spoken) && words[spoken].text == "dot"
+            && adjacent(words, spoken + 1) && isLabel(words[spoken + 1].text) {
+            return spoken + 1
+        }
+        let literal = j + 1
+        if literal < words.count && isLabel(words[literal].text) {
+            let gap = words[literal].gapBefore
+            if gap == "." || gap == ". " || gap == " ." || gap == " . " { return literal }
+        }
+        return nil
+    }
+
+    /// label (dot label)+ , last label a known ending. A dash stays inside
+    /// one label: "oleary dash aero dot com" -> oleary-aero.com.
+    /// "gmail.com" counts the same as "gmail dot com".
+    private static func parseDomain(_ words: [Word], from i: Int, tlds: Set<String>) -> (end: Int, text: String)? {
+        guard i < words.count, isLabel(words[i].text) else { return nil }
+        var j = i
+        var labels = [clean(words[j].text)]
+        while true {
+            if let next = dottedLabel(words, after: j) {
+                labels.append(clean(words[next].text))
+                j = next
+                continue
+            }
+            if j + 2 < words.count && adjacent(words, j + 1) && adjacent(words, j + 2)
+                && (words[j + 1].text == "dash" || words[j + 1].text == "hyphen")
+                && isLabel(words[j + 2].text) {
+                labels[labels.count - 1] += "-" + clean(words[j + 2].text)
+                j += 2
+                continue
+            }
+            break
+        }
+        guard labels.count >= 2, let last = labels.last, tlds.contains(last) else { return nil }
+        return (j + 1, labels.joined(separator: "."))
+    }
+
+    /// Local part, then "at", then a domain. One word, a spoken symbol
+    /// ("first dot last", "max underscore o"), or a spelled name
+    /// ("J Max O'Leary 22").
+    private static func parseEmail(_ words: [Word], from i: Int) -> Span? {
+        guard isNamePiece(words, i) else { return nil }
+        if i > 0 && nameContinues(words, i) && isNamePiece(words, i - 1) { return nil }
+        var j = i
+        var local = clean(words[j].text)
+        while true {
+            if j + 1 < words.count && nameContinues(words, j + 1) && isNamePiece(words, j + 1) {
+                j += 1
+                local += clean(words[j].text)
+                continue
+            }
+            if j + 2 < words.count && adjacent(words, j + 1) && adjacent(words, j + 2),
+               let sep = symbols[words[j + 1].text], isLabel(words[j + 2].text) {
+                j += 2
+                local += sep + clean(words[j].text)
+                continue
+            }
+            break
+        }
+        let at = j + 1
+        guard at + 1 < words.count, adjacent(words, at), words[at].text == "at",
+              adjacent(words, at + 1) else { return nil }
+        guard let dom = parseDomain(words, from: at + 1, tlds: emailTlds) else { return nil }
+        return Span(end: dom.end, rendered: local + "@" + dom.text)
+    }
+
+    private static func parseScheme(_ words: [Word], from i: Int) -> Span? {
+        let scheme = words[i].text
+        guard scheme == "http" || scheme == "https" else { return nil }
+        var j = i + 1
+        guard j < words.count, adjacent(words, j) else { return nil }
+        if words[j].text == "colon" {
+            guard j + 2 < words.count,
+                  adjacent(words, j + 1), words[j + 1].text == "slash",
+                  adjacent(words, j + 2), words[j + 2].text == "slash" else { return nil }
+            j += 3
+        }
+        guard j < words.count, adjacent(words, j),
+              let dom = parseDomain(words, from: j, tlds: emailTlds) else { return nil }
+        let path = parsePath(words, from: dom.end)
+        return Span(end: path?.end ?? dom.end, rendered: scheme + "://" + dom.text + (path?.text ?? ""))
+    }
+
+    private static func parseWww(_ words: [Word], from i: Int) -> Span? {
+        guard words[i].text == "www", i + 2 < words.count,
+              adjacent(words, i + 1), words[i + 1].text == "dot",
+              adjacent(words, i + 2),
+              let dom = parseDomain(words, from: i + 2, tlds: emailTlds) else { return nil }
+        let path = parsePath(words, from: dom.end)
+        return Span(end: path?.end ?? dom.end, rendered: "www." + dom.text + (path?.text ?? ""))
+    }
+
+    private static func parseBare(_ words: [Word], from i: Int) -> Span? {
+        guard isLabel(words[i].text), !addressStop.contains(words[i].text),
+              let dom = parseDomain(words, from: i, tlds: bareTlds) else { return nil }
+        let path = parsePath(words, from: dom.end)
+        return Span(end: path?.end ?? dom.end, rendered: dom.text + (path?.text ?? ""))
+    }
+
+    /// "slash about slash posts" -> /about/posts. A slash followed by
+    /// "the" or "a" is the end of the address, not a path.
+    private static func parsePath(_ words: [Word], from i: Int) -> (end: Int, text: String)? {
+        var j = i
+        var path = ""
+        while j + 1 < words.count && adjacent(words, j) && words[j].text == "slash"
+                && adjacent(words, j + 1) && isLabel(words[j + 1].text)
+                && !addressStop.contains(words[j + 1].text) {
+            var k = j + 1
+            var seg = words[k].text
+            while k + 2 < words.count && adjacent(words, k + 1) && adjacent(words, k + 2),
+                  let sep = symbols[words[k + 1].text], sep != ".",
+                  isLabel(words[k + 2].text), !addressStop.contains(words[k + 2].text) {
+                seg += sep + words[k + 2].text
+                k += 2
+            }
+            path += "/" + seg
+            j = k + 1
+        }
+        guard !path.isEmpty else { return nil }
+        return (j, path)
     }
 }

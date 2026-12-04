@@ -9,7 +9,7 @@ struct ConfigurationView: View {
     @State private var promptReady = false
 
     var body: some View {
-        PageScaffold(title: "Configuration") {
+        PageScaffold {
             shortcuts
             micAndLanguage
             cleanup

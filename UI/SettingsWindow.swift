@@ -133,7 +133,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         w.isMovableByWindowBackground = true
         w.appearance = NSAppearance(named: .darkAqua)
         w.isReleasedWhenClosed = false
-        w.standardWindowButton(.zoomButton)?.isHidden = true   // red + yellow only, like the screenshot
+        w.standardWindowButton(.zoomButton)?.isHidden = true
+        w.standardWindowButton(.closeButton)?.isHidden = true
+        w.standardWindowButton(.miniaturizeButton)?.isHidden = true
         w.setContentSize(NSSize(width: 900, height: 620))
         w.minSize = NSSize(width: 720, height: 480)
         w.center()
@@ -190,24 +192,21 @@ struct SettingsRoot: View {
     @EnvironmentObject var store: AppStore
 
     var body: some View {
-        HStack(alignment: .top, spacing: 14) {
-            Sidebar()
-                .frame(width: 220)
-                .frame(maxHeight: .infinity)
+        HStack(alignment: .top, spacing: 12) {
+            VStack(alignment: .leading, spacing: 8) {
+                WindowControls()
+                IconRail()
+            }
             page(store.page)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .background(ClearGlass(radius: 22))
         }
-        .padding(.horizontal, 16)
-        .padding(.bottom, 16)
-        .padding(.top, 10)
+        .padding(16)
         .ignoresSafeArea()
         .font(WhisperType.text(14))
-        .toolbar { micToolbar }
         .toolbarBackground(.hidden, for: .windowToolbar)
         .scrollContentBackground(.hidden)
         .background(Color.clear)
-        .frame(minWidth: 720, minHeight: 480)
+        .frame(minWidth: 720, minHeight: 420)
     }
 
     @ViewBuilder
@@ -220,43 +219,26 @@ struct SettingsRoot: View {
         }
     }
 
-    /// System toolbar glass is a fixed-height clip. Hide it and draw a capsule
-    /// that sizes to the mic name, or "MacBook Air Microphone" gets its caps cut.
-    @ToolbarContentBuilder
-    private var micToolbar: some ToolbarContent {
-        if #available(macOS 26.0, *) {
-            ToolbarItem(placement: .primaryAction) {
-                MicChip(name: store.micName, symbol: store.micSymbol)
-            }
-            .sharedBackgroundVisibility(.hidden)
-        } else {
-            ToolbarItem(placement: .primaryAction) {
-                MicChip(name: store.micName, symbol: store.micSymbol)
-            }
-        }
-    }
 }
 
-/// Mic name + glyph in a capsule that hugs the text, used in the toolbar.
-private struct MicChip: View {
-    let name: String
-    let symbol: String
-
+/// Close and minimize, in one short glass pill. The system traffic lights
+/// stay hidden so this is the only pair.
+struct WindowControls: View {
     var body: some View {
-        HStack(spacing: 6) {
-            Text(name)
-                .lineLimit(1)
-            Image(systemName: symbol)
-        }
-        .font(WhisperType.text(14))
-        .foregroundStyle(.primary)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background {
-            GeometryReader { geo in
-                ClearGlass(radius: geo.size.height / 2)
+        HStack(spacing: 8) {
+            Button { NSApp.keyWindow?.performClose(nil) } label: {
+                Circle().fill(Color(red: 1, green: 0.37, blue: 0.34)).frame(width: 10, height: 10)
             }
+            .buttonStyle(.plain)
+            Button { NSApp.keyWindow?.miniaturize(nil) } label: {
+                Circle().fill(Color(red: 1, green: 0.74, blue: 0.18)).frame(width: 10, height: 10)
+            }
+            .buttonStyle(.plain)
         }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .fixedSize()
+        .background(ClearGlass(radius: 20))
     }
 }
 
@@ -291,74 +273,25 @@ struct ClearGlass: NSViewRepresentable {
     }
 }
 
-struct Sidebar: View {
+/// One glass square per page. White icon, no color tile, no label.
+struct IconRail: View {
     @EnvironmentObject var store: AppStore
-    @State private var hover: Page?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Color.clear.frame(height: 40)
-            row(.home)
-            row(.configuration)
-            row(.sound)
-            row(.history)
-            Spacer(minLength: 12)
-            footer
-        }
-        .padding(.horizontal, 10)
-        .padding(.bottom, 10)
-        .padding(.top, 6)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(ClearGlass(radius: 22))
-    }
-
-    private func row(_ p: Page) -> some View {
-        let on = store.page == p
-        return Button {
-            store.page = p
-        } label: {
-            HStack(spacing: 12) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(p.tint)
-                        .frame(width: 28, height: 28)
-                    Image(systemName: p.symbol)
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(.white)
+        VStack(spacing: 8) {
+            ForEach(Page.allCases) { page in
+                let on = store.page == page
+                Button { store.page = page } label: {
+                    Image(systemName: page.symbol)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white.opacity(on ? 1 : 0.55))
+                        .frame(width: 36, height: 36)
+                        .background(ClearGlass(radius: 14))
                 }
-                Text(p.title)
-                    .font(WhisperType.text(16))
-                    .foregroundStyle(on ? Color.white : Color.primary)
-                Spacer(minLength: 0)
+                .buttonStyle(.plain)
+                .help(page.title)
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-            .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(on ? Color.accentColor : (hover == p ? Color.white.opacity(0.06) : Color.clear))
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
-        .buttonStyle(.plain)
-        .onHover { inside in hover = inside ? p : (hover == p ? nil : hover) }
-    }
-
-    /// "Whisper  1.0" pill at the bottom, where the screenshot has its name + PRO.
-    private var footer: some View {
-        HStack(spacing: 8) {
-            Text("Whisper")
-                .font(WhisperType.text(16, bold: true))
-                .foregroundStyle(.secondary)
-            Text(App.version)
-                .font(.system(size: 11, weight: .bold))
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3)
-                .background(Capsule().fill(Color.white.opacity(0.08)))
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 12)
-        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.white.opacity(0.06)))
     }
 }
 
@@ -439,20 +372,15 @@ extension View {
 /// Shared page frame: title row where the screenshot has "All time ⌃" /
 /// search, then the content column with the same 28pt gutters.
 struct PageScaffold<Content: View>: View {
-    let title: String
     @ViewBuilder let content: () -> Content
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(title)
-                .font(WhisperType.text(22, bold: true))
-                .foregroundStyle(.primary)
-                .padding(.horizontal, 28)
-                .padding(.top, 48)
             ScrollView {
-                content()
-                    .padding(.horizontal, 28)
-                    .padding(.bottom, 28)
+                VStack(alignment: .leading, spacing: 10) {
+                    content()
+                }
+                    .padding(.bottom, 16)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .glassScrollKnob()
             }
@@ -484,10 +412,13 @@ struct SettingsGroup<Content: View>: View {
             Text(title)
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(.secondary)
-                .padding(.leading, 4)
+                .padding(.horizontal, 14)
+                .padding(.top, 12)
             VStack(spacing: 0) { content() }
-                .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.white.opacity(0.06)))
         }
+        .padding(.bottom, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(ClearGlass(radius: 18))
     }
 }
 

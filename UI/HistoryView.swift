@@ -15,17 +15,8 @@ struct HistoryView: View {
 
     var body: some View {
         let groups = self.groups
-        return VStack(spacing: 0) {
-            Text("History")
-                .font(WhisperType.text(22, bold: true))
-                .foregroundStyle(.primary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 28)
-                .padding(.top, 48)
-                .padding(.bottom, 12)
+        return VStack(alignment: .leading, spacing: 10) {
             searchField
-                .padding(.horizontal, 28)
-                .padding(.bottom, 10)
             if store.history.isEmpty {
                 empty("No takes yet. Press \(History.keycaps(store.recordHotkey)) to dictate.")
             } else if groups.isEmpty {
@@ -35,18 +26,17 @@ struct HistoryView: View {
                     LazyVStack(alignment: .leading, spacing: 8) {
                         ForEach(groups) { g in
                             Text(g.title)
-                                .font(.system(size: 13, weight: .semibold))
+                                .font(.system(size: 12, weight: .semibold))
                                 .foregroundStyle(.secondary)
-                                .padding(.top, 16)
-                                .padding(.bottom, 2)
-                                .padding(.leading, 4)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(ClearGlass(radius: 12))
                             ForEach(g.takes) { t in
                                 TakeCard(take: t, file: History.file(for: t, in: App.dictationDir))
                             }
                         }
                     }
-                    .padding(.horizontal, 28)
-                    .padding(.bottom, 28)
+                    .padding(.bottom, 16)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .glassScrollKnob()
                 }
@@ -75,14 +65,16 @@ struct HistoryView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.white.opacity(0.06)))
+        .background(ClearGlass(radius: 14))
     }
 
     private func empty(_ text: String) -> some View {
         Text(text)
             .font(WhisperType.text(16))
             .foregroundStyle(.secondary)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(ClearGlass(radius: 16))
     }
 }
 
@@ -122,7 +114,7 @@ struct TakeCard: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
-        .background(shape.fill(Color.white.opacity(hover ? 0.10 : 0.06)))
+        .background(ClearGlass(radius: 14))
         .contentShape(shape)
         .onHover { hover = $0 }
         .onTapGesture { copy() }

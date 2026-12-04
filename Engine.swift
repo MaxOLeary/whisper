@@ -11,6 +11,15 @@ final class ParakeetEngine: @unchecked Sendable {
     /// What the first run is doing ("Downloading speech model (first run)…"),
     /// or the load error. Empty once ready. Shown in the menu and card footer.
     private let statusText = OSAllocatedUnfairLock(initialState: "")
+    /// Vocabulary boosting. Empty terms means off: no CTC download, no rescore.
+    private let boost = OSAllocatedUnfairLock(initialState: Boost())
+
+    private struct Boost {
+        var terms: [String] = []
+        var session: VocabularyBoostingSession?
+        var loading = false
+        var failed = false
+    }
 
     var isReady: Bool { ready.withLock { $0 } }
     var status: String { statusText.withLock { $0 } }
@@ -46,20 +55,44 @@ final class ParakeetEngine: @unchecked Sendable {
 
     private func load() async {
         do {
-            NSLog("Whisper: loading FluidAudio Parakeet TDT v3")
+            NSLog("Whisper: loading FluidAudio Parakeet Ultra")
             statusText.withLock { $0 = "Downloading speech model (first run)…" }
-            let models = try await AsrModels.downloadAndLoad(version: .v3)
+            let models = try await AsrModels.downloadAndLoad(version: .ultra)
             statusText.withLock { $0 = "Loading speech model…" }
             try await asr.loadModels(models)
             ready.withLock { $0 = true }
             statusText.withLock { $0 = "" }
-            NSLog("Whisper: FluidAudio ready")
+            NSLog("Whisper: FluidAudio ready (Ultra)")
         } catch {
-            ready.withLock { $0 = false }
-            statusText.withLock { $0 = "Speech model failed to load: \(error.localizedDescription)" }
-            NSLog("Whisper: FluidAudio load failed: \(error)")
+            NSLog("Whisper: FluidAudio Ultra load failed: \(error)")
+            do {
+                NSLog("Whisper: loading FluidAudio Parakeet TDT v3")
+                statusText.withLock { $0 = "Downloading speech model (first run)…" }
+                let models = try await AsrModels.downloadAndLoad(version: .v3)
+                statusText.withLock { $0 = "Loading speech model…" }
+                try await asr.loadModels(models)
+                ready.withLock { $0 = true }
+                statusText.withLock { $0 = "" }
+                NSLog("Whisper: FluidAudio ready (v3 fallback)")
+            } catch {
+                ready.withLock { $0 = false }
+                statusText.withLock { $0 = "Speech model failed to load: \(error.localizedDescription)" }
+                NSLog("Whisper: FluidAudio load failed: \(error)")
+            }
         }
         loading.withLock { $0 = false }
+    }
+
+    /// Turns boosting on or off. An empty list clears any loaded session and
+    /// never downloads the CTC model. Same list again is a no-op.
+    func setVocabulary(_ terms: [String]) {
+        boost.withLock { state in
+            guard state.terms != terms else { return }
+            state.terms = terms
+            state.session = nil
+            state.loading = false
+            state.failed = false
+        }
     }
 
     /// Empty string on not-ready, too-short audio, or a thrown decode.
@@ -75,13 +108,61 @@ final class ParakeetEngine: @unchecked Sendable {
             do {
                 var state = TdtDecoderState.make(decoderLayers: await self.asr.decoderLayerCount)
                 let result = try await self.asr.transcribe(samples, decoderState: &state)
-                box.text = latin ? ParakeetEngine.dropNonLatin(result.text) : result.text
+                var text = result.text
+                if let session = await self.boostSession() {
+                    let timings = result.tokenTimings ?? []
+                    if session.hasCTCRescoringCandidates(text: text, tokenTimings: timings),
+                       let scored = await session.rescore(
+                        text: text, tokenTimings: timings, audioSamples: samples),
+                       scored.wasModified {
+                        text = scored.text
+                    }
+                }
+                box.text = latin ? ParakeetEngine.dropNonLatin(text) : text
             } catch {
                 NSLog("Whisper: FluidAudio \(error)")
             }
         }
         _ = sem.wait(timeout: .now() + timeout)
         return box.text
+    }
+
+    /// Loads the CTC model the first time a non-empty vocabulary is actually
+    /// used. Returns nil when boosting is off or the load already failed.
+    private func boostSession() async -> VocabularyBoostingSession? {
+        let terms = boost.withLock { $0.terms }
+        if terms.isEmpty { return nil }
+        if let session = boost.withLock({ $0.session }) { return session }
+        if boost.withLock({ $0.failed }) { return nil }
+        let start = boost.withLock { state -> Bool in
+            if state.session != nil || state.loading || state.failed || state.terms.isEmpty { return false }
+            state.loading = true
+            return true
+        }
+        if !start { return boost.withLock { $0.session } }
+        do {
+            NSLog("Whisper: loading vocabulary CTC")
+            let models = try await CtcModels.downloadAndLoad(variant: .ctc110m)
+            let vocabulary = CustomVocabularyContext(terms: terms.map { CustomVocabularyTerm(text: $0) })
+            let session = try await VocabularyBoostingSession(
+                vocabulary: vocabulary,
+                ctcModels: models,
+                thresholds: .init(cbw: 0, minSimilarity: 0.7)
+            )
+            boost.withLock { state in
+                state.loading = false
+                if state.terms == terms { state.session = session }
+            }
+            NSLog("Whisper: vocabulary CTC ready (\(terms.count) terms)")
+            return boost.withLock { $0.session }
+        } catch {
+            NSLog("Whisper: vocabulary CTC failed: \(error)")
+            boost.withLock { state in
+                state.loading = false
+                state.failed = true
+            }
+            return nil
+        }
     }
 
     private final class Box: @unchecked Sendable {

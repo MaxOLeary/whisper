@@ -13,7 +13,9 @@ enum TranscribeCLI {
         let ensureOnly = CommandLine.arguments.contains("--ensure")
             && !CommandLine.arguments.contains("--transcribe")
         let engine = ParakeetEngine()
-        engine.latinOnly = ParakeetEngine.usesLatinScript(Config.load().language)
+        let cfg = Config.load()
+        engine.latinOnly = ParakeetEngine.usesLatinScript(cfg.language)
+        engine.setVocabulary(cfg.boostingTerms())
         engine.start()
         let deadline = Date().addingTimeInterval(120)
         while !engine.isReady && Date() < deadline {
@@ -41,7 +43,7 @@ enum TranscribeCLI {
             do {
                 let samples = try converter.resampleAudioFile(path: wav)
                 let text = engine.transcribe(samples, timeout: 90)
-                emit(["text": Numbers.digitize(text)])
+                emit(["text": Numbers.written(text)])
             } catch {
                 NSLog("Whisper transcribe CLI: \(error)")
                 emit(["error": error.localizedDescription, "text": ""])
