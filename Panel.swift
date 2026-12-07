@@ -175,7 +175,13 @@ final class WaveView: NSView {
     override var mouseDownCanMoveWindow: Bool { false }
 
     override func mouseDown(with event: NSEvent) {
-        guard let panel = window as? WavePanel, panel.cardCanDrag else { return }
+        // The full card drags from here. The pill does not: Settings, Record,
+        // and Expand are handled by the panel on mouseUp, so this has to
+        // travel up. Returning here left those three buttons dead.
+        guard let panel = window as? WavePanel, panel.cardCanDrag else {
+            super.mouseDown(with: event)
+            return
+        }
         panel.dragCard(with: event)
     }
 
