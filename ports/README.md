@@ -3,7 +3,7 @@
 Every Mac bug fix or addition lands with a markdown file in this folder, in the same commit, on GitHub.
 
 - `windows/YYYY-MM-DD-slug.md` for the Windows app
-- `linux/YYYY-MM-DD-slug.md` once a Linux build exists
+- `ports/linux/YYYY-MM-DD-slug.md` once a Linux build exists
 
 The file is for someone who has the newest Windows or Linux source and needs the same change. It is not a hotfix for a frozen exe. The Windows zip picks the change up the next time that app is built.
 

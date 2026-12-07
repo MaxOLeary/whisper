@@ -28,3 +28,7 @@ eval/*.jsonl
 # Windows tray app local env
 windows/.venv/
 windows/__pycache__/
+
+# Linux tray app local env
+linux/.venv/
+linux/__pycache__/

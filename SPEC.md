@@ -195,3 +195,42 @@ Verification (how we will know each stage worked):
 - 4. With `hotwordsScore` unset, no CTC model download starts. With it set and `VortexCFD` in `vocabulary.txt`, a segment whose text is already close can be rescore-replaced, and a segment with no candidate does not call `rescore`. Dictation with the switch off matches stage 2.
 
 Current stage: installed 2026-12-03. FluidAudio 0.18.5 loads Ultra and falls back to v3. NeMo sentence ITN stays off (`eval/itn_probe.txt`). `Numbers.written` digitizes number words, then rewrites only an email or a URL: "max at pm dot me" becomes max@pm.me, and "on the dot, period" stays words. Checked with `eval/address_spoken.txt`. Vocabulary CTC still loads only when `hotwordsScore` is above 0. `./build.sh` installed to /Applications, Postit Dev, codesign verify OK. Spoken stop-to-paste was not timed.
+
+---
+
+# Whisper on Omarchy
+
+Goal:
+On the Omarchy side of this M1 Air, clone the existing public repo `MaxOLeary/whisper`, build, and dictate. Tap to start, tap again, and the text pastes into the focused window. No new GitHub repo.
+
+Out of scope:
+- The Swift app, FluidAudio, Parakeet, the glass UI, history, and the settings window. None of that runs on Omarchy.
+- sherpa-onnx. ydotool (ReimuNotMoe, location listed as China). Do not install either.
+- Meeting mode. `--meeting` exits 2.
+- `~/.config/whisper/config.json` and `/Applications/Whisper.app`. A Linux run must not quit or replace the Mac app.
+- Writing his Hyprland config from macOS. The README shows the bind. He adds it after he boots Omarchy.
+- A commit or a push. Those wait until he asks.
+- Calling the port done from macOS. Stage 4 is a spoken take on Omarchy.
+
+Architecture (short):
+New `linux/` beside `windows/`. Python 3.12. Same library pins as `windows/requirements.txt`: PySide6 6.12.0 (Qt Group, Finland), sounddevice 0.5.6 (Matthias Geier, Germany), numpy 2.5.4. Speech is whisper.cpp v1.9.5 from ggml-org. Read the tag from `windows/PIN.txt` so the two apps cannot drift. The binary and `ggml-tiny.en.bin` land in `~/.config/whisper/linux/`. Settings are `~/.config/whisper/linux.json`. The app refuses `config.json`.
+
+Hyprland owns global keys, so the app does not grab the keyboard. `linux/app.py toggle` starts a take or ends it and pastes. A Hyprland bind calls that command. The documented chord is tap Alt+Space, not hold. On this Air, Option is Super in Omarchy, and Super+Space already opens the launcher. He can point the bind at another chord. The app does not change.
+
+Paste snapshots the clipboard with `wl-paste`, writes the transcript with `wl-copy` (Sergey Bugaev, wl-clipboard), then `wtype` (github.com/atx/wtype) sends Ctrl+V. Restore the old clipboard after 350ms. wtype's maintainer country was not on the GitHub profile on 2026-12-07. Do not install wtype until that country is confirmed outside China. If it is China, stop that stage. Do not swap in ydotool.
+
+Tray is PySide6 with Quit and the chord label. Vault note: [[Whisper]].
+
+Stages:
+- [x] 1. `linux/app.py` and `linux/README.md`, no engine. `--check` takes no mic and injects no keys. It refuses `~/.config/whisper/config.json`. Calling the toggle function twice returns to idle. It prints `CHECK OK`. It does not compile whisper.cpp and does not launch the Mac app.
+- [ ] 2. Fetch and cmake-build whisper.cpp for aarch64 Linux, download `ggml-tiny.en.bin`, and transcribe a wav. On Omarchy, `--check` compiles and prints `CHECK OK`. On macOS, `--check` refuses to compile and still prints `CHECK OK` for the dry path. A Darwin `whisper-cli` is never treated as the Omarchy binary.
+- [x] 3. Paste and the toggle command. `--check` pastes into a text field inside the process and checks the old clipboard comes back. It does not send keys to the focused app. README lists the pacman packages and the Hyprland bind. Do not write his hyprland.conf. Add `ports/linux/` from `ports/_template.md`.
+- [ ] 4. Spoken take on Omarchy. He boots Linux, clones, runs `--check`, adds the bind, says two words, and they show up in the focused window. This box stays open until that take. The Mac session cannot check it.
+
+Verification (how we will know each stage worked):
+- 1. From `projects/whisper`, `python3 linux/app.py --check` prints `CHECK OK` and exits 0. A second run still exits 0. The process never opens `config.json` for write. `/Applications/Whisper.app` is still the Mac build.
+- 2. On macOS the dry check exits 0 and the log says it did not compile. On Omarchy the same command compiles `whisper-cli`, and a generated wav comes back as text or an explicit empty transcript, not a crash. `~/.config/whisper/linux/` holds the binary and the model. `config.json` is unchanged.
+- 3. `--check` shows the in-process field received the check words and the clipboard snapshot matches afterward. README names `wl-clipboard` and `wtype`, and names ydotool as banned. No file under his Hyprland config changed.
+- 4. He says two words on Omarchy and they appear in the focused window. Until that happens the stage is open.
+
+Current stage: 1 and 3 verified on macOS (2026-12-07). `--check` printed `CLIPBOARD OK: alpha bravo`, `COMPILE SKIP: did not compile on darwin`, and `CHECK OK`. Config mtime stayed 1795213504. No runtime dir. Stage 2's macOS half is the same check. The aarch64 compile has not run. Stage 4 stays open until a spoken take on Omarchy.
