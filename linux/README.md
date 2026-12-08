@@ -25,4 +25,4 @@ bind = ALT, space, exec, /path/to/whisper/linux/.venv/bin/python /path/to/whispe
 
 The documented chord is tap Alt+Space, not hold. On this Air, Option is Super in Omarchy, and Super+Space already opens the launcher. Point the bind at another chord if that one is taken. The app does not change.
 
-The tray menu shows Alt+Space and Quit. Meeting mode is not in this build: `--meeting` exits 2.
+The tray menu shows Alt+Space and Quit.
