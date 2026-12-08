@@ -39,9 +39,8 @@ macOS 15 or later, so skip that trick.)
 ## Requirements
 
 An Apple Silicon Mac on macOS 14 or later. First launch downloads the speech
-model (about 595 MB) on its own; the menu bar shows progress. Your first
-meeting downloads the summary engine and Llama 3.2 3B (about 2 GB). Nothing
-else to install. Everything runs on the Mac, nothing is uploaded.
+model (about 595 MB) on its own; the menu bar shows progress. Nothing else
+to install. Everything runs on the Mac, nothing is uploaded.
 
 ## Hotkeys
 
@@ -63,21 +62,12 @@ Transcription is NVIDIA Parakeet Ultra running locally through FluidAudio on
 the Apple Neural Engine. If Ultra fails to load, it uses Parakeet TDT v3.
 Audio stays in RAM and is never written to disk.
 
-## Meetings
-
-Install [Postit](https://github.com/MaxOLeary/postit) and a speech bubble
-appears in it. Click it: Whisper's card records the meeting (the footer says
-Debrief), and when you stop, Llama writes notes plus the transcript and the
-report opens as a Postit sticky. Notes and the audio land in `~/Debrief`
-(change it with `meetingNotesDir` in `config.json`).
-
 ## Where things go
 
 | Thing | Where |
 |---|---|
 | Transcripts | `~/Dictation/YYYY-MM.md`, one line per take |
 | Per-take stats | `~/Dictation/stats.jsonl` (`ts`, words, audio seconds, app) |
-| Meeting notes and audio | `~/Debrief` |
 | Settings | `~/.config/whisper/config.json` |
 | Summary engine (llama-server) | `~/.config/whisper/llama` |
 | Llama 3.2 3B model | `~/.config/whisper/models` |
@@ -107,7 +97,7 @@ Building from source needs the Xcode command line tools (`swift`). No Homebrew.
 
 Mac fixes ship with a port note in [`ports/`](ports/README.md). If you have the newest Windows or Linux source, that file tells you how to make the same change, or says the change is Mac-only.
 
-The Windows tray is [`windows/`](windows/README.md). On Windows, Python 3.12+, CMake, and the Visual Studio 2022 C++ build tools, then `pip install -r windows/requirements.txt` and `python windows/app.py`. The first run builds whisper.cpp v1.9.5. Meeting mode is not in that build.
+The Windows tray is [`windows/`](windows/README.md). On Windows, Python 3.12+, CMake, and the Visual Studio 2022 C++ build tools, then `pip install -r windows/requirements.txt` and `python windows/app.py`. The first run builds whisper.cpp v1.9.5.
 
 ```sh
 ./build.sh          # builds, signs, installs /Applications/Whisper.app

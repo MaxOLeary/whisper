@@ -14,6 +14,6 @@ windows\.venv\Scripts\python windows\app.py
 
 `--check` has to print `CHECK OK`. The first one compiles whisper.cpp, so give it several minutes. A microphone has to be allowed. `RECORDING SKIP` means Windows blocked the mic. `RECORDING OK` with a blank transcript is silence, which still counts as the tool running.
 
-Then `windows\app.py` with no arguments leaves a tray icon. Option+Space records. Meeting mode is not in this build: `--meeting` exits 2. There is no installer exe.
+Then `windows\app.py` with no arguments leaves a tray icon. Option+Space records. There is no installer exe.
 
 PySide6 is Qt (Finland). sounddevice is Matthias Geier (Germany). numpy is NumPy.
