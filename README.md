@@ -12,6 +12,8 @@ Press a hotkey, talk, press it again. Whisper turns your voice into text
 on this Mac - no cloud, no account, no telemetry - and your clipboard comes
 back the way it was.
 
+<img src="screenshot.png" alt="Whisper recording, the waveform up, with Stop, Space, and Close" width="680">
+
 ## Download
 
 **[Download Whisper.zip](https://github.com/MaxOLeary/whisper/releases/latest/download/Whisper.zip)**
