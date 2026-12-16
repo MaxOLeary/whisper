@@ -17,12 +17,10 @@ linux/.venv/bin/python linux/app.py
 
 `--check` has to print `CHECK OK`. The first one on Omarchy compiles whisper.cpp and downloads `ggml-tiny.en.bin`, so give it several minutes. On macOS the output says it did not compile, then `CLIPBOARD OK`, then `CHECK OK`. The check pastes into a text field inside the process. It does not send keys to the focused app.
 
-Hyprland owns the key. The app does not grab the keyboard. Tap starts a take, tap again transcribes and pastes. Paste is `wl-copy`, then `wtype` sends Ctrl+V, then the old clipboard text comes back. Add this bind yourself after you boot Omarchy. This repo does not write your Hyprland config.
+Hyprland owns the key. The app does not grab the keyboard. Hold Right Option for 300 ms to start a take. Release to paste. Right Option+Space is `whisper toggle`. Hyprland spells that chord `ALT + SPACE`, because Right Option is the only Alt. Paste is `wl-copy`, then `wtype` sends Ctrl+V, then the old clipboard text comes back. Add this bind yourself after you boot Omarchy. This repo does not write your Hyprland config.
 
-```
-bind = ALT, space, exec, /path/to/whisper/linux/.venv/bin/python /path/to/whisper/linux/app.py toggle
-```
+Holding Right Option alone still records. Left Option is Super. `SUPER + D` is whisper toggle. `SUPER + SPACE` opens the Omarchy menu.
 
-The documented chord is tap Alt+Space, not hold. On this Air, Option is Super in Omarchy, and Super+Space already opens the launcher. Point the bind at another chord if that one is taken. The app does not change.
+The overlay is the Mac pill and card. It sits top-center in the layer namespace `whisper-pill` and does not take the keyboard. The idle look is a glass capsule. Hover opens the action bar. A take shows the recording pill, the mini pill, or the busy pill. Expand during a take shows the glass card.
 
-The tray menu shows Alt+Space and Quit.
+The tray menu shows Hold Right Option and Quit.

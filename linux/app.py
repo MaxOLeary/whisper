@@ -12,14 +12,22 @@ import sys
 sys.dont_write_bytecode = True
 
 import argparse
+import ctypes
+import errno
 import json
+import mmap
 import os
 import platform
 import re
+import select
 import shutil
+import socket
 import tarfile
 import tempfile
+import time
 from pathlib import Path
+
+from overlay import Model, paint
 
 ROOT = Path(__file__).resolve().parent
 REPO = ROOT.parent
@@ -32,10 +40,26 @@ MAC_CONFIG_PATH = CONFIG_DIR / "config.json"
 BINARY_PATH = RUNTIME_DIR / "whisper-cli"
 BINARY_TAG = RUNTIME_DIR / "binary-tag"
 TAKE_PID = RUNTIME_DIR / "take.pid"
+TAKE_SEQ = RUNTIME_DIR / "take.seq"
 TAKE_STOP = RUNTIME_DIR / "take.stop"
 TAKE_WAV = RUNTIME_DIR / "take.wav"
+TAKE_DIR = RUNTIME_DIR / "takes"
+LEVEL_PATH = RUNTIME_DIR / "level"
+RECORDING_PID = RUNTIME_DIR / "recording.pid"
+RECORDER_LOCK = RUNTIME_DIR / "recorder.lock"
+IDLE_ICON = Path.home() / ".local/share/icons/hicolor/256x256/apps/whisper.png"
+RECORDING_ICON = Path.home() / ".local/share/icons/hicolor/256x256/apps/whisper-recording.png"
+ICON_SOURCE = REPO / "icon" / "icon-1024.png"
 CHECK_WORDS = "alpha bravo"
 MAX_TAKE_SECONDS = 120
+# tiny.en invents a word on digital silence. A peak under this is not speech.
+SILENCE_PEAK = 500
+PILL_NAMESPACE = b"whisper-pill"
+ANCHOR_TOP = 1
+ANCHOR_LEFT = 4
+BTN_LEFT = 0x110
+POOL_LOGICAL_W = 428
+POOL_LOGICAL_H = 160
 
 ORG = "ggml-org"
 REPO_NAME = "whisper.cpp"
@@ -584,6 +608,72 @@ def load_settings() -> dict:
     return out
 
 
+def read_panel_prefs() -> tuple[bool, bool, tuple[float, float] | None, bool, bool, bool]:
+    """panelCompact defaults true. pillMini defaults false. Other keys stay put."""
+    refuse_mac_config(SETTINGS_PATH)
+    data: dict = {}
+    if SETTINGS_PATH.exists():
+        try:
+            loaded = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            loaded = {}
+        if isinstance(loaded, dict):
+            data = loaded
+    had_compact = "panelCompact" in data
+    had_mini = "pillMini" in data
+    compact = bool(data["panelCompact"]) if had_compact else True
+    mini = bool(data["pillMini"]) if had_mini else False
+    origin = None
+    had_origin = False
+    raw = data.get("panelOrigin")
+    if isinstance(raw, dict) and "x" in raw and "y" in raw:
+        try:
+            origin = (float(raw["x"]), float(raw["y"]))
+            had_origin = True
+        except (TypeError, ValueError):
+            origin = None
+            had_origin = False
+    return compact, mini, origin, had_compact, had_mini, had_origin
+
+
+def update_linux_json(updates: dict) -> None:
+    """Read-modify-write linux.json. Never opens config.json."""
+    refuse_mac_config(SETTINGS_PATH)
+    if not updates:
+        return
+    data = {"language": "en", "threads": 4}
+    if SETTINGS_PATH.exists():
+        try:
+            loaded = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        if not isinstance(loaded, dict):
+            return
+        data.update(loaded)
+    data.update(updates)
+    SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = SETTINGS_PATH.with_name(".linux.json.tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, SETTINGS_PATH)
+
+
+def publish_level(value: float) -> None:
+    try:
+        RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = LEVEL_PATH.with_suffix(".tmp")
+        tmp.write_text(f"{max(0.0, min(1.0, float(value))):.4f}\n", encoding="utf-8")
+        os.replace(tmp, LEVEL_PATH)
+    except OSError:
+        return
+
+
+def read_level() -> float:
+    try:
+        return max(0.0, min(1.0, float(LEVEL_PATH.read_text(encoding="utf-8").strip())))
+    except (OSError, ValueError):
+        return 0.0
+
+
 def _to_16k_int16(audio, sample_rate: int):
     import numpy as np
 
@@ -595,6 +685,15 @@ def _to_16k_int16(audio, sample_rate: int):
         x = np.interp(dst_x, src_x, x).astype(np.float32)
     y = np.clip(x, -1, 1)
     return (y * 32767.0).astype(np.int16)
+
+
+def _sample_peak(samples) -> int:
+    import numpy as np
+
+    arr = np.asarray(samples)
+    if arr.size == 0:
+        return 0
+    return int(np.max(np.abs(arr.astype(np.int32))))
 
 
 def write_wav(path: Path, samples, sample_rate: int) -> None:
@@ -610,8 +709,10 @@ def write_wav(path: Path, samples, sample_rate: int) -> None:
         handle.writeframes(data)
 
 
-def record_until_stop():
-    """Record until take.stop appears, or until MAX_TAKE_SECONDS."""
+def record_until_stop(stop_path: Path | None = None):
+    """Record until stop_path appears, or until MAX_TAKE_SECONDS."""
+    if stop_path is None:
+        stop_path = TAKE_STOP
     if not linux_aarch64():
         raise SystemExit("refusing to open the mic on this platform")
     import time
@@ -620,9 +721,13 @@ def record_until_stop():
     import sounddevice as sd
 
     chunks: list = []
+    latest = {"peak": 0.0}
 
     def callback(indata, frames, time_info, status) -> None:
-        chunks.append(np.array(indata, dtype=np.float32, copy=True))
+        copied = np.array(indata, dtype=np.float32, copy=True)
+        chunks.append(copied)
+        if copied.size:
+            latest["peak"] = float(np.max(np.abs(copied)))
 
     stream = None
     started = False
@@ -642,7 +747,9 @@ def record_until_stop():
             stream.start()
             started = True
         deadline = time.monotonic() + MAX_TAKE_SECONDS
-        while not TAKE_STOP.exists():
+        publish_level(0.0)
+        while not stop_path.exists():
+            publish_level(latest["peak"])
             if time.monotonic() >= deadline:
                 break
             time.sleep(0.05)
@@ -676,43 +783,211 @@ def take_running() -> int | None:
     return pid
 
 
-def cmd_toggle() -> int:
-    """Start a take, or stop the running take. Hyprland calls this. No key grab."""
+def _read_pid(path: Path) -> int | None:
+    if not path.is_file():
+        return None
+    try:
+        pid = int(path.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+    if pid <= 0:
+        return None
+    return pid
+
+
+def _with_recorder_lock(action):
+    import fcntl
+
+    RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+    with RECORDER_LOCK.open("a+") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        return action()
+
+
+def _clear_pidfile(path: Path, pid: int) -> None:
+    def action() -> None:
+        if _read_pid(path) == pid:
+            path.unlink(missing_ok=True)
+
+    _with_recorder_lock(action)
+
+
+def recorder_running() -> int | None:
+    pid = _read_pid(RECORDING_PID)
+    if pid is None or not _pid_alive(pid):
+        return None
+    return pid
+
+
+def _take_dir(token: str) -> Path:
+    if not token.isdigit() or len(token) > 32:
+        raise SystemExit("bad take id")
+    root = TAKE_DIR.resolve()
+    path = (root / token).resolve()
+    if path.parent != root:
+        raise SystemExit("bad take id")
+    return path
+
+
+def _stop_file_for(pid: int) -> Path | None:
+    if not TAKE_DIR.is_dir():
+        return None
+    for child in TAKE_DIR.iterdir():
+        if not child.is_dir():
+            continue
+        if _read_pid(child / "pid") == pid:
+            return child / "stop"
+    return None
+
+
+def _signal_stop() -> int:
+    def action() -> int:
+        pid = _read_pid(RECORDING_PID)
+        if pid is None or not _pid_alive(pid):
+            return 0
+        stop = _stop_file_for(pid)
+        if stop is None:
+            TAKE_STOP.write_text("stop\n", encoding="utf-8")
+            return 0
+        stop.parent.mkdir(parents=True, exist_ok=True)
+        stop.write_text("stop\n", encoding="utf-8")
+        return 0
+
+    return _with_recorder_lock(action)
+
+
+def _next_seq() -> int:
+    """Caller holds the recorder lock. A later take gets a higher number."""
+    latest = 0
+    if TAKE_SEQ.is_file():
+        try:
+            latest = int(TAKE_SEQ.read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            latest = 0
+    seq = latest + 1
+    TAKE_SEQ.write_text(f"{seq}\n", encoding="utf-8")
+    return seq
+
+
+def _paste_allowed(take_dir: Path | None) -> bool:
+    """Skip the paste once a newer take exists, so the field keeps that take."""
+    if take_dir is None:
+        return True
+    try:
+        seq = int((take_dir / "seq").read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return True
+
+    def action() -> bool:
+        if not TAKE_SEQ.is_file():
+            return True
+        try:
+            latest = int(TAKE_SEQ.read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            return True
+        return latest == seq
+
+    return _with_recorder_lock(action)
+
+
+def _start_recorder() -> int:
+    """Start one recorder. A second call while the mic is open does not spawn."""
+    import subprocess
+    import time
+
+    def action() -> int:
+        if recorder_running() is not None:
+            return 0
+        TAKE_DIR.mkdir(parents=True, exist_ok=True)
+        token = str(time.time_ns())
+        take_dir = _take_dir(token)
+        take_dir.mkdir(parents=True, exist_ok=False)
+        seq = _next_seq()
+        (take_dir / "seq").write_text(f"{seq}\n", encoding="utf-8")
+        log = (RUNTIME_DIR / "take.log").open("ab")
+        proc = None
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, str(ROOT / "app.py"), "--record", "--take", token],
+                start_new_session=True,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+            )
+            (take_dir / "pid").write_text(f"{proc.pid}\n", encoding="utf-8")
+            RECORDING_PID.write_text(f"{proc.pid}\n", encoding="utf-8")
+            TAKE_PID.write_text(f"{proc.pid}\n", encoding="utf-8")
+        except Exception:
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+            shutil.rmtree(take_dir, ignore_errors=True)
+            raise
+        finally:
+            log.close()
+        return 0
+
+    return _with_recorder_lock(action)
+
+
+def _guard_take_command(label: str) -> int | None:
     if os.environ.get("WHISPER_CHECK") == "1":
         print("check tried to start a take", file=sys.stderr)
         return 1
     if not linux_aarch64():
-        print("toggle runs on Omarchy", file=sys.stderr)
+        print(f"{label} runs on Omarchy", file=sys.stderr)
         return 1
-    import subprocess
+    return None
 
-    RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
-    if take_running() is not None:
-        TAKE_STOP.write_text("stop\n", encoding="utf-8")
+
+def cmd_toggle() -> int:
+    """Start a take, or stop the open mic. A press during transcription starts the next take."""
+    blocked = _guard_take_command("toggle")
+    if blocked is not None:
+        return blocked
+    if recorder_running() is not None:
+        return _signal_stop()
+    return _start_recorder()
+
+
+def cmd_hold_start() -> int:
+    """Start a take the way toggle does. No second recorder while one is recording."""
+    blocked = _guard_take_command("hold-start")
+    if blocked is not None:
+        return blocked
+    if recorder_running() is not None:
         return 0
-    TAKE_STOP.unlink(missing_ok=True)
-    log = (RUNTIME_DIR / "take.log").open("ab")
-    proc = subprocess.Popen(
-        [sys.executable, str(ROOT / "app.py"), "--record"],
-        start_new_session=True,
-        stdout=log,
-        stderr=subprocess.STDOUT,
-    )
-    TAKE_PID.write_text(f"{proc.pid}\n", encoding="utf-8")
-    return 0
+    return _start_recorder()
 
 
-def run_record() -> int:
+def cmd_hold_stop() -> int:
+    """Stop the recorder if one is running. A release with no take is a no-op."""
+    blocked = _guard_take_command("hold-stop")
+    if blocked is not None:
+        return blocked
+    if recorder_running() is None:
+        return 0
+    return _signal_stop()
+
+
+def run_record(token: str = "") -> int:
     if os.environ.get("WHISPER_CHECK") == "1":
         print("check tried to record", file=sys.stderr)
         return 1
     if not linux_aarch64():
         print("recording runs on Omarchy", file=sys.stderr)
         return 1
-    refuse_mac_config(MAC_CONFIG_PATH)
+    take_dir = None
+    stop_path = TAKE_STOP
     wav = TAKE_WAV
+    if token:
+        take_dir = _take_dir(token)
+        stop_path = take_dir / "stop"
+        wav = take_dir / "take.wav"
     try:
-        samples = record_until_stop()
+        samples = record_until_stop(stop_path)
+        _clear_pidfile(RECORDING_PID, os.getpid())
+        if _sample_peak(samples) < SILENCE_PEAK:
+            print("empty transcript", flush=True)
+            return 0
         write_wav(wav, samples, SAMPLE_RATE)
         settings = load_settings()
         text = transcribe(
@@ -722,9 +997,11 @@ def run_record() -> int:
             int(settings["threads"]),
             str(settings["language"]),
         )
-        if text:
+        if text and _paste_allowed(take_dir):
             paste_wayland(text)
             print(text, flush=True)
+        elif text:
+            print("stale take not pasted", flush=True)
         else:
             print("empty transcript", flush=True)
         return 0
@@ -734,8 +1011,1059 @@ def run_record() -> int:
     finally:
         wav.unlink(missing_ok=True)
         Path(str(wav.with_suffix("")) + ".txt").unlink(missing_ok=True)
-        TAKE_PID.unlink(missing_ok=True)
-        TAKE_STOP.unlink(missing_ok=True)
+        _clear_pidfile(TAKE_PID, os.getpid())
+        _clear_pidfile(RECORDING_PID, os.getpid())
+        if take_dir is not None:
+            shutil.rmtree(take_dir, ignore_errors=True)
+        else:
+            TAKE_STOP.unlink(missing_ok=True)
+        publish_level(0.0)
+
+
+def _recording_pixmap(idle):
+    """Five-bar artwork plus a bottom-right red disc at least 20 percent wide."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QColor, QPainter, QPixmap
+
+    out = QPixmap(idle.size())
+    out.fill(Qt.transparent)
+    painter = QPainter(out)
+    painter.setRenderHint(QPainter.Antialiasing, True)
+    painter.drawPixmap(0, 0, idle)
+    side = idle.width()
+    diameter = int(side * 0.28)
+    if diameter * 5 < side:
+        diameter = (side // 5) + 1
+    painter.setPen(Qt.NoPen)
+    painter.setBrush(QColor("#d32f2f"))
+    painter.drawEllipse(side - diameter, idle.height() - diameter, diameter, diameter)
+    painter.end()
+    return out
+
+
+def install_launcher_icons():
+    """Publish the 256px idle mark and the recording mark."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QPixmap
+
+    IDLE_ICON.parent.mkdir(parents=True, exist_ok=True)
+    source = QPixmap(str(ICON_SOURCE))
+    if source.isNull():
+        raise RuntimeError(f"could not read {ICON_SOURCE}")
+    idle = source.scaled(256, 256, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+    if not idle.save(str(IDLE_ICON), "PNG"):
+        raise RuntimeError(f"could not write {IDLE_ICON}")
+    recording = _recording_pixmap(idle)
+    if not recording.save(str(RECORDING_ICON), "PNG"):
+        raise RuntimeError(f"could not write {RECORDING_ICON}")
+    return IDLE_ICON, RECORDING_ICON
+
+
+class _WlMessage(ctypes.Structure):
+    _fields_ = [
+        ("name", ctypes.c_char_p),
+        ("signature", ctypes.c_char_p),
+        ("types", ctypes.c_void_p),
+    ]
+
+
+class _WlInterface(ctypes.Structure):
+    _fields_ = [
+        ("name", ctypes.c_char_p),
+        ("version", ctypes.c_int),
+        ("method_count", ctypes.c_int),
+        ("methods", ctypes.POINTER(_WlMessage)),
+        ("event_count", ctypes.c_int),
+        ("events", ctypes.POINTER(_WlMessage)),
+    ]
+
+
+class _WlArgument(ctypes.Union):
+    _fields_ = [
+        ("i", ctypes.c_int32),
+        ("u", ctypes.c_uint32),
+        ("p", ctypes.c_void_p),
+    ]
+
+
+class _RecordingPill:
+    """Wayland layer namespace whisper-pill. It does not take the keyboard."""
+
+    def __init__(self) -> None:
+        self._up = False
+        self._last_error = ""
+        self._keep: list = []
+        self._callbacks: list = []
+        self.display = None
+        self.registry = None
+        self.compositor = None
+        self.shm = None
+        self.layer_shell = None
+        self.layer_shell_version = 1
+        self.outputs: list[dict] = []
+        self.scale = 1
+        self.output = None
+        self.serial = None
+        self._closed = False
+        self._layer_keep: list = []
+        self.wl_surface = None
+        self.layer = None
+        self.region = None
+        self.pool = None
+        self.buffer = None
+        self._mapped = None
+        self._fd = None
+        self._lib = None
+        self._ns_buf = ctypes.create_string_buffer(PILL_NAMESPACE)
+        self.model = Model()
+        self.model.load_prefs(*read_panel_prefs())
+        self.seat = None
+        self.seat_version = 1
+        self.pointer = None
+        self._seat_caps = 0
+        self._events: list = []
+        self._ptr_local = None
+        self._buffers: list = []
+        self._free = [True, True]
+        self._buffer_keep: list = []
+        self._buffer_size = [(0, 0), (0, 0)]
+        self._logical = (0, 0)
+        self._place = None
+        self._input_sent = None
+        self._live = False
+        self._acked_serial = None
+        self._screen = (0, 0)
+        self._screen_at = 0.0
+        self._mode_w = 0
+        self._mode_h = 0
+        self._last = None
+        self._cursor_frame = None
+        self._cursor_cache = None
+        self._retry_at = 0.0
+        self._max_slot = 0
+        self._stride = 0
+        self._scale_sent = 0
+
+    @property
+    def up(self) -> bool:
+        return self._up
+
+    def fail(self, exc: Exception) -> None:
+        text = f"{type(exc).__name__}: {exc}"
+        if text != self._last_error:
+            print(f"pill failed: {text}", file=sys.stderr)
+            self._last_error = text
+
+    def hide(self) -> None:
+        self._up = False
+        self._logical = (0, 0)
+        self._place = None
+        self._input_sent = None
+        self._live = False
+        self._acked_serial = None
+        self.serial = None
+        if self.display is None:
+            self._release_memory()
+            return
+        try:
+            self._destroy_buffers()
+            self._destroy_proxy("layer", 7)
+            self._destroy_proxy("pool", 1)
+            self._destroy_proxy("region", 0)
+            self._destroy_proxy("wl_surface", 0)
+            self._layer_keep = []
+            if self.display is not None:
+                self._flush()
+                self._check(self._lib.wl_display_roundtrip(self.display), "hide roundtrip")
+        except Exception as exc:
+            self.fail(exc)
+            self.disconnect()
+        finally:
+            self._release_memory()
+
+    def pump(self) -> None:
+        if self.display is None or self._lib is None:
+            return
+        lib = self._lib
+        try:
+            if lib.wl_display_get_error(self.display):
+                self.disconnect()
+                return
+            lib.wl_display_dispatch_pending(self.display)
+            while lib.wl_display_prepare_read(self.display) != 0:
+                if lib.wl_display_dispatch_pending(self.display) < 0:
+                    self.disconnect()
+                    return
+            try:
+                fd = lib.wl_display_get_fd(self.display)
+                readable, _, _ = select.select([fd], [], [], 0)
+                if readable:
+                    if lib.wl_display_read_events(self.display) < 0:
+                        self.disconnect()
+                        return
+                else:
+                    lib.wl_display_cancel_read(self.display)
+            except Exception:
+                lib.wl_display_cancel_read(self.display)
+                raise
+            lib.wl_display_dispatch_pending(self.display)
+            self._flush()
+        except Exception as exc:
+            self.fail(exc)
+            self.disconnect()
+            return
+        if self._closed:
+            self._closed = False
+            self.hide()
+
+    def disconnect(self) -> None:
+        display = self.display
+        lib = self._lib
+        self.display = None
+        self._up = False
+        self.registry = None
+        self.compositor = None
+        self.shm = None
+        self.layer_shell = None
+        self.outputs = []
+        self.output = None
+        self.wl_surface = None
+        self.layer = None
+        self.region = None
+        self.pool = None
+        self.buffer = None
+        self.seat = None
+        self.pointer = None
+        self._buffers = []
+        self._free = [True, True]
+        self._buffer_size = [(0, 0), (0, 0)]
+        self._logical = (0, 0)
+        self._place = None
+        self._input_sent = None
+        self._live = False
+        self._acked_serial = None
+        self.serial = None
+        self._max_slot = 0
+        self._stride = 0
+        self._scale_sent = 0
+        self._buffer_keep = []
+        self._events = []
+        self._ptr_local = None
+        self._release_memory()
+        if display and lib is not None:
+            lib.wl_display_disconnect(display)
+
+    def _lib_open(self):
+        if self._lib is not None:
+            return self._lib
+        lib = ctypes.CDLL("libwayland-client.so.0", use_errno=True)
+        lib.wl_display_connect.argtypes = [ctypes.c_char_p]
+        lib.wl_display_connect.restype = ctypes.c_void_p
+        lib.wl_display_disconnect.argtypes = [ctypes.c_void_p]
+        lib.wl_display_disconnect.restype = None
+        lib.wl_display_roundtrip.argtypes = [ctypes.c_void_p]
+        lib.wl_display_roundtrip.restype = ctypes.c_int
+        lib.wl_display_dispatch_pending.argtypes = [ctypes.c_void_p]
+        lib.wl_display_dispatch_pending.restype = ctypes.c_int
+        lib.wl_display_prepare_read.argtypes = [ctypes.c_void_p]
+        lib.wl_display_prepare_read.restype = ctypes.c_int
+        lib.wl_display_read_events.argtypes = [ctypes.c_void_p]
+        lib.wl_display_read_events.restype = ctypes.c_int
+        lib.wl_display_cancel_read.argtypes = [ctypes.c_void_p]
+        lib.wl_display_cancel_read.restype = None
+        lib.wl_display_flush.argtypes = [ctypes.c_void_p]
+        lib.wl_display_flush.restype = ctypes.c_int
+        lib.wl_display_get_fd.argtypes = [ctypes.c_void_p]
+        lib.wl_display_get_fd.restype = ctypes.c_int
+        lib.wl_display_get_error.argtypes = [ctypes.c_void_p]
+        lib.wl_display_get_error.restype = ctypes.c_int
+        lib.wl_proxy_get_version.argtypes = [ctypes.c_void_p]
+        lib.wl_proxy_get_version.restype = ctypes.c_uint32
+        lib.wl_proxy_marshal_array_flags.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.POINTER(_WlArgument),
+        ]
+        lib.wl_proxy_marshal_array_flags.restype = ctypes.c_void_p
+        lib.wl_proxy_add_listener.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+        lib.wl_proxy_add_listener.restype = ctypes.c_int
+        self._lib = lib
+        return lib
+
+    def _iface(self, symbol: str) -> _WlInterface:
+        return _WlInterface.in_dll(self._lib, symbol)
+
+    def _msg(self, name: str, signature: str, types) -> _WlMessage:
+        raw_name = name.encode()
+        raw_sig = signature.encode()
+        self._keep.append(raw_name)
+        self._keep.append(raw_sig)
+        self._keep.append(types)
+        types_ptr = ctypes.addressof(types) if types is not None else None
+        return _WlMessage(raw_name, raw_sig, types_ptr)
+
+    def _types(self, *ptrs):
+        arr = (ctypes.c_void_p * len(ptrs))()
+        for index, ptr in enumerate(ptrs):
+            arr[index] = ptr
+        self._keep.append(arr)
+        return arr
+
+    def _build_interfaces(self) -> None:
+        self.surface_iface = self._iface("wl_surface_interface")
+        self.output_iface = self._iface("wl_output_interface")
+        self.registry_iface = self._iface("wl_registry_interface")
+        self.compositor_iface = self._iface("wl_compositor_interface")
+        self.shm_iface = self._iface("wl_shm_interface")
+        self.shm_pool_iface = self._iface("wl_shm_pool_interface")
+        self.buffer_iface = self._iface("wl_buffer_interface")
+        self.region_iface = self._iface("wl_region_interface")
+        self.seat_iface = self._iface("wl_seat_interface")
+        self.pointer_iface = self._iface("wl_pointer_interface")
+        none = None
+        self.lsurf_iface = _WlInterface()
+        lsurf_methods = (_WlMessage * 8)(
+            self._msg("set_size", "uu", self._types(none, none)),
+            self._msg("set_anchor", "u", self._types(none)),
+            self._msg("set_exclusive_zone", "i", self._types(none)),
+            self._msg("set_margin", "iiii", self._types(none, none, none, none)),
+            self._msg("set_keyboard_interactivity", "u", self._types(none)),
+            self._msg("get_popup", "o", self._types(none)),
+            self._msg("ack_configure", "u", self._types(none)),
+            self._msg("destroy", "", None),
+        )
+        lsurf_events = (_WlMessage * 2)(
+            self._msg("configure", "uuu", self._types(none, none, none)),
+            self._msg("closed", "", None),
+        )
+        self._keep.append(lsurf_methods)
+        self._keep.append(lsurf_events)
+        shell_name = b"zwlr_layer_surface_v1"
+        self._keep.append(shell_name)
+        self.lsurf_iface.name = shell_name
+        self.lsurf_iface.version = 4
+        self.lsurf_iface.method_count = 8
+        self.lsurf_iface.methods = lsurf_methods
+        self.lsurf_iface.event_count = 2
+        self.lsurf_iface.events = lsurf_events
+        shell_methods = (_WlMessage * 1)(
+            self._msg(
+                "get_layer_surface",
+                "no?ous",
+                self._types(
+                    ctypes.addressof(self.lsurf_iface),
+                    ctypes.addressof(self.surface_iface),
+                    ctypes.addressof(self.output_iface),
+                    none,
+                    none,
+                ),
+            ),
+        )
+        self._keep.append(shell_methods)
+        self.shell_iface = _WlInterface()
+        layer_name = b"zwlr_layer_shell_v1"
+        self._keep.append(layer_name)
+        self.shell_iface.name = layer_name
+        self.shell_iface.version = 4
+        self.shell_iface.method_count = 1
+        self.shell_iface.methods = shell_methods
+        self.shell_iface.event_count = 0
+        self.shell_iface.events = None
+
+    def _flush(self) -> None:
+        rc = self._lib.wl_display_flush(self.display)
+        if rc < 0 and ctypes.get_errno() != errno.EAGAIN:
+            self._check(rc, "flush")
+
+    def _check(self, rc: int, what: str) -> None:
+        if rc >= 0 and self.display and self._lib.wl_display_get_error(self.display) == 0:
+            return
+        err = self._lib.wl_display_get_error(self.display) if self.display else -1
+        errno = ctypes.get_errno()
+        detail = os.strerror(errno) if errno else ""
+        raise RuntimeError(f"{what} failed rc={rc} display_error={err} errno={errno} {detail}")
+
+    def _marshal(self, proxy, opcode, interface, version, args, flags=0):
+        buf = (_WlArgument * max(len(args), 1))()
+        for index, src in enumerate(args):
+            buf[index] = src
+        iface = ctypes.addressof(interface) if interface is not None else None
+        return self._lib.wl_proxy_marshal_array_flags(proxy, opcode, iface, version, flags, buf)
+
+    def _u(self, value: int) -> _WlArgument:
+        arg = _WlArgument()
+        arg.u = value
+        return arg
+
+    def _i(self, value: int) -> _WlArgument:
+        arg = _WlArgument()
+        arg.i = value
+        return arg
+
+    def _p(self, value) -> _WlArgument:
+        arg = _WlArgument()
+        arg.p = value
+        return arg
+
+    def _connect(self) -> None:
+        lib = self._lib_open()
+        self._build_interfaces()
+        self.display = lib.wl_display_connect(None)
+        if not self.display:
+            raise RuntimeError(f"wl_display_connect failed errno={ctypes.get_errno()}")
+        version = lib.wl_proxy_get_version(self.display)
+        self.registry = self._marshal(self.display, 1, self.registry_iface, version, [self._p(None)])
+        if not self.registry:
+            raise RuntimeError("get_registry failed")
+        self._listen_registry()
+        self._check(lib.wl_display_roundtrip(self.display), "registry roundtrip")
+        if self.compositor is None or self.shm is None or self.layer_shell is None:
+            raise RuntimeError("layer shell is not available")
+        for item in self.outputs:
+            self._listen_output(item["proxy"])
+        self._check(lib.wl_display_roundtrip(self.display), "output roundtrip")
+        if self.outputs:
+            chosen = max(self.outputs, key=lambda item: item["scale"])
+            self.output = chosen["proxy"]
+            self.scale = max(1, int(chosen["scale"]))
+
+    def _listen_registry(self) -> None:
+        global_cb = ctypes.CFUNCTYPE(
+            None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_char_p, ctypes.c_uint32
+        )
+        remove_cb = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32)
+
+        def on_global(_data, _registry, name, interface, version):
+            try:
+                self._bind_global(int(name), interface.decode(), int(version))
+            except Exception as exc:
+                self.fail(exc)
+
+        def on_remove(_data, _registry, _name):
+            return None
+
+        cb_global = global_cb(on_global)
+        cb_remove = remove_cb(on_remove)
+        self._callbacks.extend((cb_global, cb_remove))
+
+        class Listener(ctypes.Structure):
+            _fields_ = [("global_", ctypes.c_void_p), ("remove", ctypes.c_void_p)]
+
+        listener = Listener(
+            ctypes.cast(cb_global, ctypes.c_void_p).value,
+            ctypes.cast(cb_remove, ctypes.c_void_p).value,
+        )
+        self._keep.append(listener)
+        self._check(
+            self._lib.wl_proxy_add_listener(self.registry, ctypes.addressof(listener), None),
+            "registry listener",
+        )
+
+    def _bind_global(self, name: int, interface: str, version: int) -> None:
+        if interface == "wl_compositor" and self.compositor is None:
+            self.compositor = self._bind(name, self.compositor_iface, min(version, 4))
+        elif interface == "wl_shm" and self.shm is None:
+            self.shm = self._bind(name, self.shm_iface, min(version, 1))
+        elif interface == "zwlr_layer_shell_v1" and self.layer_shell is None:
+            use = min(version, 4)
+            self.layer_shell_version = use
+            self.layer_shell = self._bind(name, self.shell_iface, use)
+        elif interface == "wl_seat" and self.seat is None:
+            use = min(version, 7)
+            self.seat_version = use
+            self.seat = self._bind(name, self.seat_iface, use)
+            self._listen_seat()
+        elif interface == "wl_output":
+            proxy = self._bind(name, self.output_iface, min(version, 2))
+            self.outputs.append({"proxy": proxy, "scale": 1, "width": 0, "height": 0})
+
+    def _bind(self, name: int, iface: _WlInterface, version: int):
+        name_ptr = ctypes.cast(ctypes.addressof(iface), ctypes.POINTER(ctypes.c_void_p))[0]
+        proxy = self._marshal(
+            self.registry,
+            0,
+            iface,
+            version,
+            [self._u(name), self._p(name_ptr), self._u(version), self._p(None)],
+        )
+        if not proxy:
+            raise RuntimeError(f"bind failed errno={ctypes.get_errno()}")
+        return proxy
+
+    def _listen_output(self, proxy) -> None:
+        geom_t = ctypes.CFUNCTYPE(
+            None,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_char_p,
+            ctypes.c_char_p,
+            ctypes.c_int32,
+        )
+        mode_t = ctypes.CFUNCTYPE(
+            None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32
+        )
+        done_t = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p)
+        scale_t = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32)
+
+        def on_ignore(*_args):
+            return None
+
+        def on_mode(_data, output, flags, width, height, _refresh):
+            if int(flags) & 1 == 0:
+                return
+            for item in self.outputs:
+                if item["proxy"] == output:
+                    item["width"] = int(width)
+                    item["height"] = int(height)
+                    self._mode_w = int(width)
+                    self._mode_h = int(height)
+
+        def on_scale(_data, output, factor):
+            for item in self.outputs:
+                if item["proxy"] == output:
+                    item["scale"] = int(factor)
+
+        callbacks = (geom_t(on_ignore), mode_t(on_mode), done_t(on_ignore), scale_t(on_scale))
+        self._callbacks.extend(callbacks)
+
+        class Listener(ctypes.Structure):
+            _fields_ = [
+                ("a", ctypes.c_void_p),
+                ("b", ctypes.c_void_p),
+                ("c", ctypes.c_void_p),
+                ("d", ctypes.c_void_p),
+            ]
+
+        listener = Listener(*(ctypes.cast(cb, ctypes.c_void_p).value for cb in callbacks))
+        self._keep.append(listener)
+        self._check(
+            self._lib.wl_proxy_add_listener(proxy, ctypes.addressof(listener), None),
+            "output listener",
+        )
+
+    def frame(self, recording: bool, take: bool) -> None:
+        now = time.monotonic()
+        if now < self._retry_at:
+            self.pump()
+            return
+        try:
+            self._frame(recording, take, now)
+        except Exception as exc:
+            self.fail(exc)
+            self.hide()
+            self.disconnect()
+            self._retry_at = time.monotonic() + 1.0
+            return
+        self.pump()
+
+    def _frame(self, recording: bool, take: bool, now: float) -> None:
+        dt = 1.0 / 60.0 if self._last is None else now - self._last
+        self._last = now
+        self.model.screen = self._screen_size()
+        self.model.level = read_level() if recording else 0.0
+        self.model.advance(now, dt, recording, take)
+        events = self._events
+        self._events = []
+        self.model.buttons(events, now)
+        self.model.layout()
+        global_pos = self._cursor_global() if self.model.visible else None
+        local = self._surface_local(self.model.geom, global_pos)
+        self.model.pointer(local, global_pos, now)
+        pres = self.model.layout()
+        if pres.get("visible"):
+            local = self._surface_local(pres, global_pos)
+            self._present(pres, self.model._box(local))
+            self._up = True
+        elif self.layer is not None:
+            self.hide()
+        try:
+            if self.model.pop_toggle():
+                cmd_toggle()
+            dirty = self.model.pop_prefs()
+            if dirty:
+                update_linux_json(dirty)
+        except Exception as exc:
+            self.fail(exc)
+
+    def _surface_local(self, pres: dict, global_pos):
+        if global_pos is not None and pres.get("visible"):
+            return (global_pos[0] - pres["x"], global_pos[1] - pres["y"])
+        return self._ptr_local
+
+    def _hypr(self, command: str) -> str | None:
+        sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+        runtime = os.environ.get("XDG_RUNTIME_DIR")
+        if not sig or not runtime:
+            return None
+        path = os.path.join(runtime, "hypr", sig, ".socket.sock")
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(0.05)
+            sock.connect(path)
+            sock.sendall(command.encode())
+            chunks: list[bytes] = []
+            while True:
+                data = sock.recv(65536)
+                if not data:
+                    break
+                chunks.append(data)
+            return b"".join(chunks).decode()
+        except OSError:
+            return None
+        finally:
+            sock.close()
+
+    def _read_cursor(self):
+        text = self._hypr("cursorpos")
+        if not text:
+            return None
+        parts = text.replace(",", " ").split()
+        if len(parts) < 2:
+            return None
+        try:
+            return (float(parts[0]), float(parts[1]))
+        except ValueError:
+            return None
+
+    def _cursor_global(self):
+        if self._cursor_frame is not None and self._cursor_frame == self._last:
+            return self._cursor_cache
+        self._cursor_frame = self._last
+        self._cursor_cache = self._read_cursor()
+        return self._cursor_cache
+
+    def _hypr_screen(self):
+        text = self._hypr("j/monitors")
+        if not text:
+            return None
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError:
+            return None
+        if isinstance(data, dict):
+            data = data.get("monitors") or []
+        if not isinstance(data, list) or not data:
+            return None
+        chosen = next((item for item in data if item.get("focused")), data[0])
+        try:
+            scale = float(chosen.get("scale") or 1) or 1.0
+            width = int(round(float(chosen["width"]) / scale))
+            height = int(round(float(chosen["height"]) / scale))
+        except (KeyError, TypeError, ValueError):
+            return None
+        if width < 1 or height < 1:
+            return None
+        return (width, height)
+
+    def _screen_size(self):
+        now = time.monotonic()
+        if self._screen[0] > 0 and now - self._screen_at < 2.0:
+            return self._screen
+        size = self._hypr_screen()
+        if size is None and self._mode_w > 0 and self.scale:
+            scale = max(1, int(self.scale))
+            size = (max(1, self._mode_w // scale), max(1, self._mode_h // scale))
+        if size is None:
+            size = self._screen if self._screen[0] > 0 else (1280, 800)
+        self._screen = size
+        self._screen_at = now
+        return size
+
+    def _present(self, pres: dict, pointer_box) -> None:
+        if self.display is None:
+            self._connect()
+        self._grab_pointer()
+        self._ensure_pool()
+        self._apply_place(pres)
+        scale = max(1, int(self.scale))
+        buf_w = int(pres["w"]) * scale
+        buf_h = int(pres["h"]) * scale
+        stride = buf_w * 4
+        if stride * buf_h > self._max_slot:
+            raise RuntimeError(f"frame {buf_w}x{buf_h} exceeds the shm pool")
+        index = self._acquire(buf_w, buf_h)
+        if index is None:
+            return
+        paint(
+            self.model,
+            self._mapped,
+            buf_w,
+            buf_h,
+            stride,
+            scale,
+            pointer_box,
+            index * self._max_slot,
+        )
+        self._set_input(pres["input"])
+        self._marshal(self.wl_surface, 1, None, 0, [self._p(self._buffers[index]), self._i(0), self._i(0)])
+        self._marshal(self.wl_surface, 9, None, 0, [self._i(0), self._i(0), self._i(buf_w), self._i(buf_h)])
+        self._marshal(self.wl_surface, 6, None, 0, [])
+        self._flush()
+
+    def _apply_place(self, pres: dict) -> None:
+        width = int(pres["w"])
+        height = int(pres["h"])
+        if pres.get("anchor") == "top":
+            anchor = ANCHOR_TOP
+            margins = (0, 0, 0, 0)
+        else:
+            anchor = ANCHOR_TOP | ANCHOR_LEFT
+            margins = (int(pres["y"]), 0, 0, int(pres["x"]))
+        place = (width, height, anchor, margins)
+        if self.layer is None:
+            self._create_layer(width, height, anchor, margins)
+            self._place = place
+            self._logical = (width, height)
+            return
+        if place == self._place:
+            return
+        self._marshal(self.layer, 0, None, 0, [self._u(width), self._u(height)])
+        self._marshal(self.layer, 1, None, 0, [self._u(anchor)])
+        top, right, bottom, left = margins
+        self._marshal(
+            self.layer,
+            3,
+            None,
+            0,
+            [self._i(top), self._i(right), self._i(bottom), self._i(left)],
+        )
+        size_changed = (width, height) != self._logical
+        self._place = place
+        self._logical = (width, height)
+        if size_changed:
+            self._marshal(self.wl_surface, 6, None, 0, [])
+            self._check(self._lib.wl_display_roundtrip(self.display), "resize roundtrip")
+            self._ack()
+
+    def _create_layer(self, width: int, height: int, anchor: int, margins) -> None:
+        version = int(self._lib.wl_proxy_get_version(self.compositor))
+        self.wl_surface = self._marshal(self.compositor, 0, self.surface_iface, version, [self._p(None)])
+        if not self.wl_surface:
+            raise RuntimeError("create_surface failed")
+        self.layer = self._marshal(
+            self.layer_shell,
+            0,
+            self.lsurf_iface,
+            self.layer_shell_version,
+            [
+                self._p(None),
+                self._p(self.wl_surface),
+                self._p(self.output),
+                self._u(3),
+                self._p(ctypes.addressof(self._ns_buf)),
+            ],
+        )
+        if not self.layer:
+            raise RuntimeError("get_layer_surface failed")
+        self._listen_layer()
+        self._marshal(self.layer, 0, None, 0, [self._u(width), self._u(height)])
+        self._marshal(self.layer, 1, None, 0, [self._u(anchor)])
+        self._marshal(self.layer, 2, None, 0, [self._i(-1)])
+        top, right, bottom, left = margins
+        self._marshal(
+            self.layer,
+            3,
+            None,
+            0,
+            [self._i(top), self._i(right), self._i(bottom), self._i(left)],
+        )
+        self._marshal(self.layer, 4, None, 0, [self._u(0)])
+        scale = max(1, int(self.scale))
+        self._marshal(self.wl_surface, 8, None, 0, [self._i(scale)])
+        self._scale_sent = scale
+        self._marshal(self.wl_surface, 6, None, 0, [])
+        self._check(self._lib.wl_display_roundtrip(self.display), "configure roundtrip")
+        if self.serial is None:
+            raise RuntimeError("pill configure missing")
+        self._ack()
+        self._live = True
+
+    def _ack(self) -> None:
+        if self.layer is None or self.serial is None:
+            return
+        if self._acked_serial == self.serial:
+            return
+        self._marshal(self.layer, 6, None, 0, [self._u(int(self.serial))])
+        self._acked_serial = self.serial
+
+    def _set_input(self, rect) -> None:
+        if not rect or len(rect) != 4:
+            return
+        box = tuple(int(v) for v in rect)
+        if box[2] < 1 or box[3] < 1 or box == self._input_sent:
+            return
+        version = int(self._lib.wl_proxy_get_version(self.compositor))
+        region = self._marshal(self.compositor, 1, self.region_iface, version, [self._p(None)])
+        if not region:
+            raise RuntimeError("create_region failed")
+        x, y, w, h = box
+        self._marshal(region, 1, None, 0, [self._i(x), self._i(y), self._i(w), self._i(h)])
+        self._marshal(self.wl_surface, 5, None, 0, [self._p(region)])
+        old = self.region
+        self.region = region
+        self._input_sent = box
+        if old:
+            self._marshal(old, 0, None, 0, [], flags=1)
+
+    def _ensure_pool(self) -> None:
+        scale = max(1, int(self.scale))
+        stride = POOL_LOGICAL_W * scale * 4
+        slot = stride * (POOL_LOGICAL_H * scale)
+        if self.pool is not None and self._max_slot == slot:
+            return
+        if self.pool is not None:
+            self._destroy_buffers()
+            self._destroy_proxy("pool", 1)
+            self._release_memory()
+        total = slot * 2
+        fd = os.memfd_create("whisper-pill")
+        try:
+            os.ftruncate(fd, total)
+            mapped = mmap.mmap(fd, total, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+        except Exception:
+            os.close(fd)
+            raise
+        self._fd = fd
+        self._mapped = mapped
+        self.pool = self._marshal(
+            self.shm,
+            0,
+            self.shm_pool_iface,
+            1,
+            [self._p(None), self._i(fd), self._i(total)],
+        )
+        if not self.pool:
+            raise RuntimeError("create_pool failed")
+        self._max_slot = slot
+        self._stride = stride
+
+    def _acquire(self, buf_w: int, buf_h: int):
+        for index in (0, 1):
+            if not self._free[index]:
+                continue
+            stale = (
+                index >= len(self._buffers)
+                or self._buffers[index] is None
+                or self._buffer_size[index] != (buf_w, buf_h)
+            )
+            if stale:
+                self._make_buffer(index, buf_w, buf_h)
+            self._free[index] = False
+            return index
+        return None
+
+    def _make_buffer(self, index: int, buf_w: int, buf_h: int) -> None:
+        while len(self._buffers) <= index:
+            self._buffers.append(None)
+        while len(self._buffer_keep) <= index:
+            self._buffer_keep.append(None)
+        while len(self._buffer_size) <= index:
+            self._buffer_size.append((0, 0))
+        old = self._buffers[index]
+        if old:
+            self._marshal(old, 0, None, 0, [], flags=1)
+            self._buffers[index] = None
+        stride = buf_w * 4
+        proxy = self._marshal(
+            self.pool,
+            0,
+            self.buffer_iface,
+            1,
+            [
+                self._p(None),
+                self._i(index * self._max_slot),
+                self._i(buf_w),
+                self._i(buf_h),
+                self._i(stride),
+                self._u(0),
+            ],
+        )
+        if not proxy:
+            raise RuntimeError("create_buffer failed")
+        self._buffers[index] = proxy
+        self._buffer_size[index] = (buf_w, buf_h)
+        self._listen_buffer(proxy, index)
+
+    def _listen_buffer(self, proxy, index: int) -> None:
+        release_t = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p)
+
+        def on_release(_data, _buffer, slot=index):
+            if 0 <= slot < len(self._free):
+                self._free[slot] = True
+
+        callback = release_t(on_release)
+
+        class Listener(ctypes.Structure):
+            _fields_ = [("release", ctypes.c_void_p)]
+
+        listener = Listener(ctypes.cast(callback, ctypes.c_void_p).value)
+        self._buffer_keep[index] = (callback, listener)
+        self._check(
+            self._lib.wl_proxy_add_listener(proxy, ctypes.addressof(listener), None),
+            "buffer listener",
+        )
+
+    def _destroy_buffers(self) -> None:
+        if self.display is not None and self._lib is not None:
+            for proxy in self._buffers:
+                if proxy:
+                    self._marshal(proxy, 0, None, 0, [], flags=1)
+        self._buffers = []
+        self._buffer_keep = []
+        self._buffer_size = [(0, 0), (0, 0)]
+        self._free = [True, True]
+
+    def _listen_seat(self) -> None:
+        cap_t = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32)
+        name_t = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p)
+
+        def on_caps(_data, _seat, caps):
+            self._seat_caps = int(caps)
+            if self._seat_caps & 1:
+                self._grab_pointer()
+
+        def on_name(_data, _seat, _name):
+            return None
+
+        callbacks = (cap_t(on_caps), name_t(on_name))
+        self._callbacks.extend(callbacks)
+
+        class Listener(ctypes.Structure):
+            _fields_ = [("caps", ctypes.c_void_p), ("name", ctypes.c_void_p)]
+
+        listener = Listener(*(ctypes.cast(cb, ctypes.c_void_p).value for cb in callbacks))
+        self._keep.append(listener)
+        self._check(
+            self._lib.wl_proxy_add_listener(self.seat, ctypes.addressof(listener), None),
+            "seat listener",
+        )
+
+    def _grab_pointer(self) -> None:
+        if self.pointer is not None or self.seat is None:
+            return
+        if not (self._seat_caps & 1):
+            return
+        self.pointer = self._marshal(
+            self.seat,
+            0,
+            self.pointer_iface,
+            self.seat_version,
+            [self._p(None)],
+        )
+        if not self.pointer:
+            raise RuntimeError("get_pointer failed")
+        self._listen_pointer()
+
+    def _listen_pointer(self) -> None:
+        enter_t = ctypes.CFUNCTYPE(
+            None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32
+        )
+        leave_t = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p)
+        motion_t = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int32, ctypes.c_int32)
+        button_t = ctypes.CFUNCTYPE(
+            None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32
+        )
+        axis_t = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int32)
+        frame_t = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p)
+        source_t = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32)
+        stop_t = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32)
+        discrete_t = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int32)
+
+        def on_enter(_data, _pointer, _serial, _surface, x, y):
+            self._ptr_local = (x / 256.0, y / 256.0)
+
+        def on_leave(_data, _pointer, _serial, _surface):
+            self._ptr_local = None
+
+        def on_motion(_data, _pointer, _time, x, y):
+            self._ptr_local = (x / 256.0, y / 256.0)
+
+        def on_button(_data, _pointer, _serial, _time, button, state):
+            if int(button) != BTN_LEFT:
+                return
+            self._events.append((int(state) == 1, self._ptr_local, self._read_cursor()))
+
+        def on_ignore(*_args):
+            return None
+
+        callbacks = (
+            enter_t(on_enter),
+            leave_t(on_leave),
+            motion_t(on_motion),
+            button_t(on_button),
+            axis_t(on_ignore),
+            frame_t(on_ignore),
+            source_t(on_ignore),
+            stop_t(on_ignore),
+            discrete_t(on_ignore),
+        )
+        self._callbacks.extend(callbacks)
+
+        class Listener(ctypes.Structure):
+            _fields_ = [(f"f{i}", ctypes.c_void_p) for i in range(9)]
+
+        listener = Listener(*(ctypes.cast(cb, ctypes.c_void_p).value for cb in callbacks))
+        self._keep.append(listener)
+        self._check(
+            self._lib.wl_proxy_add_listener(self.pointer, ctypes.addressof(listener), None),
+            "pointer listener",
+        )
+
+    def _listen_layer(self) -> None:
+        conf_t = ctypes.CFUNCTYPE(
+            None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32
+        )
+        closed_t = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p)
+
+        def on_configure(_data, _surface, serial, _width, _height):
+            self.serial = int(serial)
+            if self._live:
+                self._ack()
+
+        def on_closed(_data, _surface):
+            self._closed = True
+
+        callbacks = (conf_t(on_configure), closed_t(on_closed))
+
+        class Listener(ctypes.Structure):
+            _fields_ = [("a", ctypes.c_void_p), ("b", ctypes.c_void_p)]
+
+        listener = Listener(*(ctypes.cast(cb, ctypes.c_void_p).value for cb in callbacks))
+        self._layer_keep = [callbacks, listener]
+        self._check(
+            self._lib.wl_proxy_add_listener(self.layer, ctypes.addressof(listener), None),
+            "layer listener",
+        )
+
+    def _destroy_proxy(self, attr: str, opcode: int) -> None:
+        proxy = getattr(self, attr)
+        if not proxy or self.display is None or self._lib is None:
+            setattr(self, attr, None)
+            return
+        setattr(self, attr, None)
+        self._marshal(proxy, opcode, None, 0, [], flags=1)
+
+    def _release_memory(self) -> None:
+        mapped = self._mapped
+        self._mapped = None
+        if mapped is not None:
+            mapped.close()
+        fd = self._fd
+        self._fd = None
+        if fd is not None:
+            os.close(fd)
+
+    def shutdown(self) -> None:
+        self.hide()
+        self.disconnect()
 
 
 def run_tray() -> int:
@@ -746,25 +2074,50 @@ def run_tray() -> int:
         print("the tray runs on Omarchy", file=sys.stderr)
         return 1
     try:
-        from PySide6.QtGui import QAction, QColor, QIcon, QPixmap
+        from PySide6.QtCore import QTimer
+        from PySide6.QtGui import QAction, QIcon
         from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
     except ImportError:
         print("PySide6 is not installed", file=sys.stderr)
         return 1
     app = QApplication([])
     app.setQuitOnLastWindowClosed(False)
-    pix = QPixmap(22, 22)
-    pix.fill(QColor(240, 240, 240))
-    tray = QSystemTrayIcon(QIcon(pix))
+    try:
+        idle_path, recording_path = install_launcher_icons()
+    except RuntimeError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    idle_icon = QIcon(str(idle_path))
+    recording_icon = QIcon(str(recording_path))
+    if idle_icon.isNull() or recording_icon.isNull():
+        print("tray icon png failed to load", file=sys.stderr)
+        return 1
+    tray = QSystemTrayIcon(idle_icon)
     tray.setToolTip("Whisper")
     menu = QMenu()
-    chord = QAction("Alt+Space", menu)
+    chord = QAction("Hold Right Option", menu)
     chord.setEnabled(False)
     quit_action = QAction("Quit", menu)
     quit_action.triggered.connect(app.quit)
     menu.addAction(chord)
     menu.addAction(quit_action)
     tray.setContextMenu(menu)
+    pill = _RecordingPill()
+    app.aboutToQuit.connect(pill.shutdown)
+    shown = {"recording": None}
+
+    def poll() -> None:
+        take = take_running() is not None
+        recording = recorder_running() is not None
+        if shown["recording"] != take:
+            shown["recording"] = take
+            tray.setIcon(recording_icon if take else idle_icon)
+        pill.frame(recording, take)
+
+    timer = QTimer()
+    timer.timeout.connect(poll)
+    timer.start(16)
+    poll()
     tray.show()
     return app.exec()
 
@@ -1017,7 +2370,8 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--meeting", action="store_true")
     parser.add_argument("--record", action="store_true")
-    parser.add_argument("command", nargs="?", choices=("toggle",))
+    parser.add_argument("--take", default="")
+    parser.add_argument("command", nargs="?", choices=("toggle", "hold-start", "hold-stop"))
     args = parser.parse_args(argv)
     if args.meeting:
         print("meeting mode is not in this build", file=sys.stderr)
@@ -1025,9 +2379,13 @@ def main(argv: list[str]) -> int:
     if args.check:
         return run_check()
     if args.record:
-        return run_record()
+        return run_record(args.take or "")
     if args.command == "toggle":
         return cmd_toggle()
+    if args.command == "hold-start":
+        return cmd_hold_start()
+    if args.command == "hold-stop":
+        return cmd_hold_stop()
     return run_tray()
 
 
