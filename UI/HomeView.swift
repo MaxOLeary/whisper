@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-// MARK: - Home: range picker, stat tiles, Get started
+// MARK: - Home: a 2 by 2 of stat bubbles, record bar underneath at the same width
 
 struct HomeView: View {
     @EnvironmentObject var store: AppStore
@@ -11,28 +11,28 @@ struct HomeView: View {
         Stats.snapshot(stats: store.stats, history: store.history, range: range)
     }
 
-    private var isTranscribing: Bool {
-        if case .transcribing = store.state { return true }
-        return false
-    }
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 12) {
             tiles
-            startRecording
+            HomeStartBar()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(Color.clear)
         .onAppear { store.refresh() }
     }
 
+    /// Speed is the top-left bubble. The other three read across, then down.
     private var tiles: some View {
         let s = snap
-        return HStack(alignment: .center, spacing: 8) {
-            StatTile(value: "\(s.averageSpeed)", unit: "wpm") { rangeMenu }
-            StatTile(value: s.words.formatted(), unit: nil) { Text("Words") }
-            StatTile(value: "\(s.appsUsed)", unit: nil) { Text("Apps used") }
-            StatTile(value: Stats.formatTimeSaved(minutes: s.timeSavedMinutes), unit: nil) { Text("Time saved") }
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 12) {
+                StatTile(value: "\(s.averageSpeed)", unit: "wpm") { rangeMenu }
+                StatTile(value: s.words.formatted(), unit: nil) { Text("Words") }
+            }
+            HStack(spacing: 12) {
+                StatTile(value: "\(s.appsUsed)", unit: nil) { Text("Apps used") }
+                StatTile(value: Stats.formatTimeSaved(minutes: s.timeSavedMinutes), unit: nil) { Text("Time saved") }
+            }
         }
     }
 
@@ -44,7 +44,7 @@ struct HomeView: View {
             }
         } label: {
             HStack(spacing: 4) {
-                Text("Average speed")
+                Text("Speed")
                 Image(systemName: "chevron.up.chevron.down")
                     .font(.system(size: 9, weight: .semibold))
             }
@@ -53,8 +53,18 @@ struct HomeView: View {
         .menuIndicator(.hidden)
     }
 
-    /// The other pages already live in the sidebar. Home only offers the hotkey.
-    private var startRecording: some View {
+}
+
+/// Same width as the two stat columns, sitting under them.
+struct HomeStartBar: View {
+    @EnvironmentObject var store: AppStore
+
+    private var isTranscribing: Bool {
+        if case .transcribing = store.state { return true }
+        return false
+    }
+
+    var body: some View {
         Button {
             store.toggleRecording()
         } label: {
@@ -77,22 +87,22 @@ struct StatTile<Label: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             label()
-                .font(.system(size: 12, weight: .medium))
+                .font(.system(size: 15, weight: .medium))
                 .foregroundStyle(.secondary)
-            HStack(alignment: .firstTextBaseline, spacing: 4) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(value)
-                    .font(WhisperType.text(20, bold: true))
+                    .font(WhisperType.text(34, bold: true))
                 if let unit {
                     Text(unit)
-                        .font(.system(size: 12, weight: .medium))
+                        .font(.system(size: 15, weight: .medium))
                         .foregroundStyle(.secondary)
                 }
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .frame(maxWidth: .infinity, minHeight: 72, alignment: .leading)
-        .background(ClearGlass(radius: 16))
+        .padding(.horizontal, 18)
+        .padding(.vertical, 16)
+        .frame(maxWidth: .infinity, minHeight: 112, alignment: .leading)
+        .background(ClearGlass(radius: 20))
     }
 }
 
@@ -108,13 +118,13 @@ struct GetStartedRow<Trailing: View>: View {
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(.white)
             Text(title)
-                .font(WhisperType.text(15))
+                .font(WhisperType.text(17))
                 .foregroundStyle(.primary)
             Spacer(minLength: 12)
             trailing()
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 14)
         .background(hover ? Color.primary.opacity(0.05) : Color.clear)
         .contentShape(Rectangle())
         .onHover { hover = $0 }

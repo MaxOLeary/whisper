@@ -22,7 +22,7 @@ struct HistoryView: View {
             } else if groups.isEmpty {
                 empty("No takes match “\(query)”.")
             } else {
-                ScrollView {
+                SoftScrollView(pinBottomFade: true) {
                     LazyVStack(alignment: .leading, spacing: 8) {
                         ForEach(groups) { g in
                             Text(g.title)
@@ -40,8 +40,6 @@ struct HistoryView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .glassScrollKnob()
                 }
-                .scrollContentBackground(.hidden)
-                .softScrollEdges()
                 .background(Color.clear)
             }
         }

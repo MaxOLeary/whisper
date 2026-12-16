@@ -7,7 +7,7 @@ struct SoundView: View {
     @EnvironmentObject var store: AppStore
 
     var body: some View {
-        PageScaffold {
+        PageScaffold(lockWhenFits: true) {
             SettingsGroup(title: "Sounds") {
                 SettingsRow(title: "Sounds") {
                     Toggle("", isOn: Binding(

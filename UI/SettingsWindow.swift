@@ -84,6 +84,7 @@ final class SettingsChromeWindow: NSWindow {
         guard !placing else { return }
         placing = true
         insetTrafficLights()
+        tightenCorners()
         placing = false
     }
 
@@ -107,6 +108,18 @@ final class SettingsChromeWindow: NSWindow {
     }
 }
 
+extension NSWindow {
+    /// Unified toolbars round the frame so far the corner eats the side.
+    /// Private per-window radius. 12 is closer to a plain border.
+    func tightenCorners() {
+        let sel = NSSelectorFromString("_setCornerRadius:")
+        guard let method = class_getInstanceMethod(NSWindow.self, sel) else { return }
+        typealias SetRadius = @convention(c) (AnyObject, Selector, CGFloat) -> Void
+        let set = unsafeBitCast(method_getImplementation(method), to: SetRadius.self)
+        set(self, sel, 12)
+    }
+}
+
 final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private let store: AppStore
     /// Whoever was in front when the window opened. Opening the window makes
@@ -125,7 +138,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         w.title = ""
         w.titleVisibility = .hidden
         w.titlebarAppearsTransparent = true
-        w.toolbarStyle = .unified
+        w.toolbarStyle = .unifiedCompact
         w.isOpaque = false
         w.backgroundColor = .clear
         w.hasShadow = false
@@ -136,6 +149,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         w.standardWindowButton(.zoomButton)?.isHidden = true
         w.standardWindowButton(.closeButton)?.isHidden = true
         w.standardWindowButton(.miniaturizeButton)?.isHidden = true
+        w.tightenCorners()
         w.setContentSize(NSSize(width: 900, height: 620))
         w.minSize = NSSize(width: 720, height: 480)
         w.center()
@@ -193,10 +207,7 @@ struct SettingsRoot: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
-            VStack(alignment: .leading, spacing: 8) {
-                WindowControls()
-                IconRail()
-            }
+            rail
             page(store.page)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
@@ -207,6 +218,13 @@ struct SettingsRoot: View {
         .scrollContentBackground(.hidden)
         .background(Color.clear)
         .frame(minWidth: 720, minHeight: 420)
+    }
+
+    private var rail: some View {
+        VStack(alignment: .center, spacing: 8) {
+            WindowControls()
+            IconRail()
+        }
     }
 
     @ViewBuilder
@@ -221,24 +239,139 @@ struct SettingsRoot: View {
 
 }
 
-/// Close and minimize, in one short glass pill. The system traffic lights
-/// stay hidden so this is the only pair.
+/// Close and minimize, centered on the icon column. The system traffic lights
+/// stay hidden. The plate hugs the two lights. Marks show only while the pill
+/// is hovered, the way macOS 27 does.
 struct WindowControls: View {
+    @State private var hover = false
+    @State private var isKey = true
+
     var body: some View {
-        HStack(spacing: 8) {
-            Button { NSApp.keyWindow?.performClose(nil) } label: {
-                Circle().fill(Color(red: 1, green: 0.37, blue: 0.34)).frame(width: 10, height: 10)
+        HStack(spacing: 7) {
+            TrafficLight(symbol: "xmark", active: isKey, showsMark: hover && isKey,
+                         top: Color(red: 1, green: 0.58, blue: 0.50),
+                         mid: Color(red: 1, green: 0.34, blue: 0.30),
+                         low: Color(red: 0.82, green: 0.16, blue: 0.14)) {
+                NSApp.keyWindow?.performClose(nil)
             }
-            .buttonStyle(.plain)
-            Button { NSApp.keyWindow?.miniaturize(nil) } label: {
-                Circle().fill(Color(red: 1, green: 0.74, blue: 0.18)).frame(width: 10, height: 10)
+            TrafficLight(symbol: "minus", active: isKey, showsMark: hover && isKey,
+                         top: Color(red: 1, green: 0.90, blue: 0.45),
+                         mid: Color(red: 0.99, green: 0.72, blue: 0.10),
+                         low: Color(red: 0.84, green: 0.52, blue: 0.02)) {
+                NSApp.keyWindow?.miniaturize(nil)
             }
-            .buttonStyle(.plain)
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 4)
         .fixedSize()
-        .background(ClearGlass(radius: 20))
+        .background(ClearGlass(radius: 11, regular: true))
+        .background(KeyWindowFlag(isKey: $isKey))
+        .onHover { hover = $0 }
+    }
+}
+
+/// Active lights have a top shine and a bounce of light off the bottom.
+/// Unfocused windows go flat gray, same as the system buttons.
+private struct TrafficLight: View {
+    let symbol: String
+    var active: Bool
+    var showsMark: Bool
+    let top: Color
+    let mid: Color
+    let low: Color
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            ZStack {
+                if active {
+                    Circle().fill(
+                        LinearGradient(stops: [
+                            .init(color: top, location: 0),
+                            .init(color: mid, location: 0.42),
+                            .init(color: low, location: 0.72),
+                            .init(color: mid, location: 1),
+                        ], startPoint: .top, endPoint: .bottom)
+                    )
+                    Circle().fill(
+                        RadialGradient(
+                            colors: [Color.white.opacity(0.72), Color.white.opacity(0)],
+                            center: UnitPoint(x: 0.5, y: 1.05),
+                            startRadius: 0,
+                            endRadius: 8
+                        )
+                    )
+                    Ellipse()
+                        .fill(Color.white.opacity(0.62))
+                        .frame(width: 8, height: 3.2)
+                        .blur(radius: 0.5)
+                        .offset(y: -4.2)
+                    Circle().stroke(Color.black.opacity(0.22), lineWidth: 0.4)
+                } else {
+                    Circle().fill(Color(white: 0.46))
+                }
+                if showsMark {
+                    mark
+                }
+            }
+            .frame(width: 14, height: 14)
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private var mark: some View {
+        if symbol == "minus" {
+            Capsule()
+                .fill(Color.black)
+                .frame(width: 7, height: 1.6)
+        } else {
+            Image(systemName: "xmark")
+                .font(.system(size: 7, weight: .black))
+                .foregroundStyle(.black)
+        }
+    }
+}
+
+/// Reports whether this window is key. The plate's glass view does not take hits.
+private struct KeyWindowFlag: NSViewRepresentable {
+    @Binding var isKey: Bool
+
+    func makeNSView(context: Context) -> KeyFlagView {
+        let view = KeyFlagView()
+        view.onChange = { isKey = $0 }
+        return view
+    }
+
+    func updateNSView(_ view: KeyFlagView, context: Context) {
+        view.onChange = { isKey = $0 }
+    }
+}
+
+private final class KeyFlagView: NSView {
+    var onChange: ((Bool) -> Void)?
+    private var tokens: [NSObjectProtocol] = []
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        tokens.forEach(NotificationCenter.default.removeObserver)
+        tokens.removeAll()
+        guard let window else {
+            onChange?(false)
+            return
+        }
+        onChange?(window.isKeyWindow)
+        for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
+            tokens.append(NotificationCenter.default.addObserver(forName: name, object: window, queue: .main) { [weak self] note in
+                self?.onChange?((note.object as? NSWindow)?.isKeyWindow ?? false)
+            })
+        }
+    }
+
+    deinit {
+        tokens.forEach(NotificationCenter.default.removeObserver)
     }
 }
 
@@ -282,11 +415,15 @@ struct IconRail: View {
             ForEach(Page.allCases) { page in
                 let on = store.page == page
                 Button { store.page = page } label: {
-                    Image(systemName: page.symbol)
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(.white.opacity(on ? 1 : 0.55))
-                        .frame(width: 36, height: 36)
-                        .background(ClearGlass(radius: 14))
+                    ZStack {
+                        Color.clear
+                        Image(systemName: page.symbol)
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.white.opacity(on ? 1 : 0.55))
+                    }
+                    .frame(width: 36, height: 36)
+                    .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .background(ClearGlass(radius: 8))
                 }
                 .buttonStyle(.plain)
                 .help(page.title)
@@ -353,17 +490,103 @@ extension View {
         background(GlassScrollerInstaller())
     }
 
-    /// Content dissolves at the viewport instead of being sliced by a hard edge.
-    func softScrollEdges() -> some View {
-        mask {
-            VStack(spacing: 0) {
-                LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
-                    .frame(height: 28)
-                Rectangle().fill(Color.black)
-                LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
-                    .frame(height: 40)
+}
+
+/// Scroll view whose top edge stays solid until the content has actually moved up.
+/// The fade only appears once you push past the top, and only while more content is below.
+struct SoftScrollView<Content: View>: View {
+    var lockWhenFits: Bool = false
+    /// History keeps a dissolve on the bottom edge even when the offset math misses a lazy list.
+    var pinBottomFade: Bool = false
+    @ViewBuilder var content: () -> Content
+    @State private var offset: CGFloat = 0
+    @State private var contentHeight: CGFloat = 0
+    @State private var viewport: CGFloat = 0
+
+    private var overflows: Bool { viewport > 1 && contentHeight > viewport + 4 }
+    private var showTopFade: Bool { overflows && offset < -8 }
+    private var showBottomFade: Bool {
+        pinBottomFade || (overflows && contentHeight - viewport + offset > 24)
+    }
+
+    var body: some View {
+        ScrollView {
+            content()
+                .background {
+                    GeometryReader { geo in
+                        Color.clear.preference(
+                            key: SoftScrollKey.self,
+                            value: SoftScrollInfo(
+                                offset: geo.frame(in: .named("softScroll")).minY,
+                                height: geo.size.height
+                            )
+                        )
+                    }
+                }
+        }
+        .coordinateSpace(name: "softScroll")
+        .background {
+            GeometryReader { geo in
+                Color.clear.preference(key: SoftViewportKey.self, value: geo.size.height)
             }
         }
+        .onPreferenceChange(SoftScrollKey.self) { info in
+            let next = info.offset.rounded()
+            if next != offset { offset = next }
+            let height = info.height.rounded()
+            if height != contentHeight { contentHeight = height }
+        }
+        .onPreferenceChange(SoftViewportKey.self) { height in
+            let next = height.rounded()
+            if next != viewport { viewport = next }
+        }
+        .scrollDisabled(lockWhenFits && !overflows)
+        .scrollContentBackground(.hidden)
+        .scrollIndicators(lockWhenFits && !overflows ? .hidden : .visible)
+        .mask { fadeMask }
+    }
+
+    @ViewBuilder
+    private var fadeMask: some View {
+        if showTopFade || showBottomFade {
+            VStack(spacing: 0) {
+                if showTopFade {
+                    LinearGradient(stops: [
+                        .init(color: .black.opacity(0.2), location: 0),
+                        .init(color: .black.opacity(0.72), location: 0.55),
+                        .init(color: .black, location: 1),
+                    ], startPoint: .top, endPoint: .bottom)
+                        .frame(height: 64)
+                }
+                Rectangle().fill(Color.black)
+                if showBottomFade {
+                    LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
+                        .frame(height: 56)
+                }
+            }
+        } else {
+            Rectangle().fill(Color.black)
+        }
+    }
+}
+
+private struct SoftScrollInfo: Equatable {
+    var offset: CGFloat
+    var height: CGFloat
+}
+
+private struct SoftScrollKey: PreferenceKey {
+    static var defaultValue = SoftScrollInfo(offset: 0, height: 0)
+    static func reduce(value: inout SoftScrollInfo, nextValue: () -> SoftScrollInfo) {
+        let next = nextValue()
+        if next.height > 0 { value = next }
+    }
+}
+
+private struct SoftViewportKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
     }
 }
 
@@ -372,21 +595,17 @@ extension View {
 /// Shared page frame: title row where the screenshot has "All time ⌃" /
 /// search, then the content column with the same 28pt gutters.
 struct PageScaffold<Content: View>: View {
+    var lockWhenFits: Bool = false
     @ViewBuilder let content: () -> Content
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
-                    content()
-                }
-                    .padding(.bottom, 16)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .glassScrollKnob()
+        SoftScrollView(lockWhenFits: lockWhenFits) {
+            VStack(alignment: .leading, spacing: 10) {
+                content()
             }
-            .scrollContentBackground(.hidden)
-            .scrollIndicators(.visible)
-            .softScrollEdges()
+            .padding(.bottom, 16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .glassScrollKnob()
         }
         .background(Color.clear)
     }
