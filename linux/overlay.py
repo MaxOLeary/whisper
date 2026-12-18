@@ -10,9 +10,17 @@ import math
 
 PILL_W = 132
 PILL_H = 48
-CARD_W = 428
-CARD_H = 120
-CARD_RADIUS = 32
+CARD_W = 376
+CARD_H = 106
+CARD_RADIUS = 28
+# Draw-time only. Stored levels stay as the audio left them.
+WAVE_GAIN = 1.8
+GLASS_ALPHA = 0.70
+# Recording card only. Idle pill and hints stay on GLASS_ALPHA.
+CARD_GLASS_ALPHA = 0.90
+# Band above the footer. The footer word sits on the left.
+CARD_WAVE_TOP = 8.0
+CARD_WAVE_SLOT = 66.0
 IDLE_INSET = 3
 TOP_INSET = 5
 CORAL = (0xEF / 255, 0x5B / 255, 0x4A / 255)
@@ -93,6 +101,24 @@ def _input_box(hit, offset, width, height):
     x1 = max(x0 + 1, min(width, x1))
     y1 = max(y0 + 1, min(height, y1))
     return (int(x0), int(y0), int(x1 - x0), int(y1 - y0))
+
+
+def drag_global(origin_xy, local_xy) -> tuple[float, float]:
+    """Screen position from the layer origin plus the surface-local point."""
+    return (float(origin_xy[0]) + float(local_xy[0]), float(origin_xy[1]) + float(local_xy[1]))
+
+
+def _drawn_height(level: float, full: float, slot: float, floor: float) -> float:
+    capped = min(1.0, max(0.0, float(level)))
+    span = max(float(floor), capped * float(full) * WAVE_GAIN)
+    if slot > 0:
+        span = min(float(slot), span)
+    return span
+
+
+def _busy_height(level: float, full: float, slot: float, floor: float) -> float:
+    """Pasting ripple. No WAVE_GAIN. min(slot, max(floor, level * full))."""
+    return min(float(slot), max(float(floor), float(level) * float(full)))
 
 
 def _hit_pad(shape):
@@ -696,6 +722,8 @@ def _cairo():
     cairo.cairo_set_operator.argtypes = [void, ctypes.c_int]
     cairo.cairo_set_line_width.argtypes = [void, ctypes.c_double]
     cairo.cairo_set_line_cap.argtypes = [void, ctypes.c_int]
+    cairo.cairo_set_antialias.argtypes = [void, ctypes.c_int]
+    cairo.cairo_arc_negative.argtypes = [void, ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double]
     cairo.cairo_move_to.argtypes = [void, ctypes.c_double, ctypes.c_double]
     cairo.cairo_line_to.argtypes = [void, ctypes.c_double, ctypes.c_double]
     cairo.cairo_arc.argtypes = [void, ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double]
@@ -728,24 +756,24 @@ def _libs():
     return _LIBS
 
 
-def _font(px: float, weight: int):
-    key = (px, weight)
+def _font(px: float, weight: int, family: str = "Sans"):
+    key = (family, px, weight)
     if key in _FONTS:
         return _FONTS[key]
     _, pango, _, _ = _libs()
-    desc = pango.pango_font_description_from_string(b"Sans")
+    desc = pango.pango_font_description_from_string(family.encode("utf-8"))
     pango.pango_font_description_set_absolute_size(desc, float(px) * 1024)
     pango.pango_font_description_set_weight(desc, int(weight))
     _FONTS[key] = desc
     return desc
 
 
-def _layout(cr, text: str, px: float, weight: int):
+def _layout(cr, text: str, px: float, weight: int, family: str = "Sans"):
     import ctypes
 
     _, pango, pangocairo, _ = _libs()
     layout = pangocairo.pango_cairo_create_layout(cr)
-    pango.pango_layout_set_font_description(layout, _font(px, weight))
+    pango.pango_layout_set_font_description(layout, _font(px, weight, family))
     pango.pango_layout_set_text(layout, text.encode("utf-8"), -1)
     width = ctypes.c_int()
     height = ctypes.c_int()
@@ -790,9 +818,9 @@ def _stroke_round(cr, x, y, w, h, r, width, color) -> None:
     cairo.cairo_stroke(cr)
 
 
-def _text(cr, text: str, x: float, y: float, px: float, weight: int, color, align: str = "left") -> None:
+def _text(cr, text: str, x: float, y: float, px: float, weight: int, color, align: str = "left", family: str = "Sans") -> None:
     cairo, _, pangocairo, _ = _libs()
-    layout, width, height = _layout(cr, text, px, weight)
+    layout, width, height = _layout(cr, text, px, weight, family)
     try:
         if align == "center":
             x -= width / 2
@@ -804,8 +832,8 @@ def _text(cr, text: str, x: float, y: float, px: float, weight: int, color, alig
         _unref(layout)
 
 
-def _text_size(cr, text: str, px: float, weight: int):
-    layout, width, height = _layout(cr, text, px, weight)
+def _text_size(cr, text: str, px: float, weight: int, family: str = "Sans"):
+    layout, width, height = _layout(cr, text, px, weight, family)
     _unref(layout)
     return width, height
 
@@ -874,23 +902,6 @@ def _chevron(cr, cx, cy, alpha: float) -> None:
     _arrow(cr, cx + span, cy + span, cx + 1.3, cy + 1.3)
 
 
-def _mic(cr, cx, cy, alpha: float) -> None:
-    cairo, _, _, _ = _libs()
-    cairo.cairo_set_source_rgba(cr, 1, 1, 1, alpha)
-    _fill_round(cr, cx - 3.1, cy - 7.2, 6.2, 8.4, 3.1, (1, 1, 1, alpha))
-    cairo.cairo_set_line_width(cr, 1.3)
-    cairo.cairo_set_line_cap(cr, 1)
-    cairo.cairo_new_path(cr)
-    cairo.cairo_move_to(cr, cx, cy + 1.2)
-    cairo.cairo_line_to(cr, cx, cy + 4.6)
-    cairo.cairo_move_to(cr, cx - 3.6, cy + 4.6)
-    cairo.cairo_line_to(cr, cx + 3.6, cy + 4.6)
-    cairo.cairo_stroke(cr)
-    cairo.cairo_new_path(cr)
-    cairo.cairo_arc(cr, cx, cy - 1.0, 5.0, 0.15 * math.pi, 0.85 * math.pi)
-    cairo.cairo_stroke(cr)
-
-
 def _bars(cr, n, pitch, bar_w, center_x, mid_y, heights, alphas) -> None:
     total = n * pitch - (pitch - bar_w)
     x0 = center_x - total / 2
@@ -907,8 +918,9 @@ def _bars(cr, n, pitch, bar_w, center_x, mid_y, heights, alphas) -> None:
         )
 
 
-def _glass(cr, x, y, w, h, radius) -> None:
-    _fill_round(cr, x, y, w, h, radius, (0.16, 0.16, 0.16, 0.18))
+def _glass(cr, x, y, w, h, radius, alpha: float | None = None) -> None:
+    plate = GLASS_ALPHA if alpha is None else alpha
+    _fill_round(cr, x, y, w, h, radius, (0.16, 0.16, 0.16, plate))
     inset = 0.5
     _stroke_round(
         cr,
@@ -975,10 +987,11 @@ def _ticker(cr, model: Model) -> None:
     disc = model.disc_rect()
     center_x = (disc[0] + disc[2] + sx + sw) / 2
     mid_y = sy + sh / 2
-    heights = [max(2.0, levels[i] * 18) for i in range(n)]
     if model.panel_state == "busy":
+        heights = [_busy_height(levels[i], 18, sh, 2.0) for i in range(n)]
         shade = alphas
     else:
+        heights = [_drawn_height(levels[i], 18, sh, 2.0) for i in range(n)]
         shade = [0.45 + 0.55 * i / (n - 1) for i in range(n)]
     _bars(cr, n, 3, 1.5, center_x, mid_y, heights, shade)
 
@@ -995,10 +1008,11 @@ def _mini_bars(cr, model: Model) -> None:
         if model.panel_state == "busy":
             level = ripple[i]
             alphas.append(ripple_a[i])
+            heights.append(_busy_height(level, 12, sh, 2.0))
         else:
             level = 0.15 + 0.85 * live * bell
             alphas.append(1.0)
-        heights.append(max(2.0, level * 12))
+            heights.append(_drawn_height(level, 12, sh, 2.0))
     _bars(cr, n, 4, 2, sx + sw / 2, sy + sh / 2, heights, alphas)
 
 
@@ -1048,26 +1062,28 @@ def _footer_items(model: Model):
 def _card_bars(cr, model: Model) -> None:
     n = model.card_slots()
     levels, busy_a = model.levels(n)
-    max_h = 62
-    min_h = 1.6
+    full = 62.0
+    floor = 1.6
+    gain = 1.0 if model.panel_state == "busy" else WAVE_GAIN
     heights = []
     alphas = []
     for i in range(n):
-        raw = levels[i] * max_h
-        heights.append(max(min_h, raw))
-        if raw <= min_h:
+        grown = min(1.0, max(0.0, levels[i])) * full * gain
+        heights.append(min(CARD_WAVE_SLOT, max(floor, grown)))
+        if grown <= floor:
             alphas.append(0.30)
         elif model.panel_state == "busy":
             alphas.append(busy_a[i])
         else:
             alphas.append(0.40 + 0.60 * min(1.0, levels[i] * 1.5))
-    _bars(cr, n, 3, 1.5, 24 + (CARD_W - 48) / 2, 14 + max_h / 2, heights, alphas)
+    mid = CARD_WAVE_TOP + CARD_WAVE_SLOT / 2
+    _bars(cr, n, 3, 1.5, 24 + (CARD_W - 48) / 2, mid, heights, alphas)
 
 
 def _draw(cr, model: Model, pointer_box=None) -> None:
     cairo, _, _, _ = _libs()
     if model.mode == "card":
-        _glass(cr, 0, 0, CARD_W, CARD_H, CARD_RADIUS)
+        _glass(cr, 0, 0, CARD_W, CARD_H, CARD_RADIUS, CARD_GLASS_ALPHA)
         cairo.cairo_save(cr)
         cairo.cairo_new_path(cr)
         _round(cr, 0, 0, CARD_W, CARD_H, CARD_RADIUS)
@@ -1111,22 +1127,26 @@ def _draw(cr, model: Model, pointer_box=None) -> None:
 def _draw_footer(cr, model: Model) -> None:
     dim_a = 0.28 if model.footer_dim else 0.45
     bright_a = 0.55 if model.footer_dim else 0.9
-    mid = 100.0
-    _mic(cr, 24, mid, dim_a)
-    _, th = _text_size(cr, "Whisper", 13, 500)
-    _text(cr, "Whisper", 48, mid - th / 2, 13, 500, (1, 1, 1, dim_a))
+    mid = 90.0
+    _, th = _text_size(cr, "Whisper", 13, 400, "Libron")
+    _text(cr, "Whisper", 16, mid - th / 2, 13, 400, (1, 1, 1, dim_a), family="Libron")
     x = float(CARD_W - 24)
     for label, cap in reversed(_footer_items(model)):
         if cap:
-            tw, th = _text_size(cr, cap, 12, 600)
+            # Libron has no option glyph. Space and esc are Libron Bold.
+            if cap == "⌥":
+                face, weight = "Sans", 600
+            else:
+                face, weight = "Libron", 700
+            tw, th = _text_size(cr, cap, 12, weight, face)
             w = tw + 14
             cap_x = x - w
             _fill_round(cr, cap_x, mid - 10, w, 20, 5, (1, 1, 1, 0.13))
-            _text(cr, cap, cap_x + 7, mid - th / 2, 12, 600, (1, 1, 1, bright_a))
+            _text(cr, cap, cap_x + 7, mid - th / 2, 12, weight, (1, 1, 1, bright_a), family=face)
             x = cap_x - 5
         if label:
-            tw, th = _text_size(cr, label, 13, 500)
-            _text(cr, label, x - tw, mid - th / 2, 13, 500, (1, 1, 1, dim_a))
+            tw, th = _text_size(cr, label, 13, 400, "Libron")
+            _text(cr, label, x - tw, mid - th / 2, 13, 400, (1, 1, 1, dim_a), family="Libron")
             x -= tw + 18
 
 

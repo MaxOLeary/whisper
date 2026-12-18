@@ -27,7 +27,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from overlay import Model, paint
+from overlay import Model, drag_global, paint
 
 ROOT = Path(__file__).resolve().parent
 REPO = ROOT.parent
@@ -35,7 +35,11 @@ PIN_FILE = REPO / "windows" / "PIN.txt"
 
 CONFIG_DIR = Path.home() / ".config" / "whisper"
 SETTINGS_PATH = CONFIG_DIR / "linux.json"
-RUNTIME_DIR = CONFIG_DIR / "linux"
+_runtime_env = os.environ.get("WHISPER_RUNTIME")
+if _runtime_env:
+    RUNTIME_DIR = Path(_runtime_env)
+else:
+    RUNTIME_DIR = CONFIG_DIR / "linux"
 MAC_CONFIG_PATH = CONFIG_DIR / "config.json"
 BINARY_PATH = RUNTIME_DIR / "whisper-cli"
 BINARY_TAG = RUNTIME_DIR / "binary-tag"
@@ -47,6 +51,7 @@ TAKE_DIR = RUNTIME_DIR / "takes"
 LEVEL_PATH = RUNTIME_DIR / "level"
 RECORDING_PID = RUNTIME_DIR / "recording.pid"
 RECORDER_LOCK = RUNTIME_DIR / "recorder.lock"
+CANCEL_PATH = RUNTIME_DIR / "cancel"
 IDLE_ICON = Path.home() / ".local/share/icons/hicolor/256x256/apps/whisper.png"
 RECORDING_ICON = Path.home() / ".local/share/icons/hicolor/256x256/apps/whisper-recording.png"
 ICON_SOURCE = REPO / "icon" / "icon-1024.png"
@@ -555,6 +560,14 @@ def paste_text(text: str, field: Field | None, clipboard: MemoryClipboard | None
     paste_wayland(text)
 
 
+def deliver_transcript(text: str, field: Field | None = None, clipboard: MemoryClipboard | None = None) -> bool:
+    """Paste unless this runtime was cancelled. A cancel marker blocks the paste."""
+    if CANCEL_PATH.exists():
+        return False
+    paste_text(text, field, clipboard)
+    return True
+
+
 def snapshot_wayland() -> bytes | None:
     import subprocess
 
@@ -819,6 +832,12 @@ def recorder_running() -> int | None:
     return pid
 
 
+def frame_flags() -> tuple[bool, bool]:
+    if CANCEL_PATH.exists():
+        return (False, False)
+    return (recorder_running() is not None, take_running() is not None)
+
+
 def _take_dir(token: str) -> Path:
     if not token.isdigit() or len(token) > 32:
         raise SystemExit("bad take id")
@@ -840,20 +859,49 @@ def _stop_file_for(pid: int) -> Path | None:
     return None
 
 
+def _write_stop_locked() -> None:
+    """Caller holds the recorder lock. Same stop file _signal_stop writes."""
+    pid = _read_pid(RECORDING_PID)
+    if pid is None or not _pid_alive(pid):
+        return
+    stop = _stop_file_for(pid)
+    if stop is None:
+        TAKE_STOP.write_text("stop\n", encoding="utf-8")
+        return
+    stop.parent.mkdir(parents=True, exist_ok=True)
+    stop.write_text("stop\n", encoding="utf-8")
+
+
 def _signal_stop() -> int:
     def action() -> int:
-        pid = _read_pid(RECORDING_PID)
-        if pid is None or not _pid_alive(pid):
-            return 0
-        stop = _stop_file_for(pid)
-        if stop is None:
-            TAKE_STOP.write_text("stop\n", encoding="utf-8")
-            return 0
-        stop.parent.mkdir(parents=True, exist_ok=True)
-        stop.write_text("stop\n", encoding="utf-8")
+        _write_stop_locked()
         return 0
 
     return _with_recorder_lock(action)
+
+
+def _live_take_dirs() -> list[Path]:
+    """Take directories whose pid file names a live recording or take process."""
+    found: list[Path] = []
+    seen: set[Path] = set()
+    if not TAKE_DIR.is_dir():
+        return found
+    for pidfile in (RECORDING_PID, TAKE_PID):
+        pid = _read_pid(pidfile)
+        if pid is None or not _pid_alive(pid):
+            continue
+        for child in TAKE_DIR.iterdir():
+            if not child.is_dir() or _read_pid(child / "pid") != pid:
+                continue
+            if child in seen:
+                continue
+            seen.add(child)
+            found.append(child)
+    return found
+
+
+def _take_is_live() -> bool:
+    return recorder_running() is not None or take_running() is not None
 
 
 def _next_seq() -> int:
@@ -898,6 +946,8 @@ def _start_recorder() -> int:
     def action() -> int:
         if recorder_running() is not None:
             return 0
+        # A new take may paste. Leave any older take directory's cancel file.
+        CANCEL_PATH.unlink(missing_ok=True)
         TAKE_DIR.mkdir(parents=True, exist_ok=True)
         token = str(time.time_ns())
         take_dir = _take_dir(token)
@@ -968,6 +1018,28 @@ def cmd_hold_stop() -> int:
     return _signal_stop()
 
 
+def cmd_cancel() -> int:
+    """Cancel a live take so nothing is pasted. Idle does not start a recorder."""
+    if not _take_is_live():
+        CANCEL_PATH.unlink(missing_ok=True)
+        print("idle")
+        return 3
+
+    def action() -> int:
+        if not _take_is_live():
+            CANCEL_PATH.unlink(missing_ok=True)
+            print("idle")
+            return 3
+        CANCEL_PATH.write_text("cancel\n", encoding="utf-8")
+        for take_dir in _live_take_dirs():
+            (take_dir / "cancel").write_text("cancel\n", encoding="utf-8")
+        _write_stop_locked()
+        print("cancelled")
+        return 0
+
+    return _with_recorder_lock(action)
+
+
 def run_record(token: str = "") -> int:
     if os.environ.get("WHISPER_CHECK") == "1":
         print("check tried to record", file=sys.stderr)
@@ -997,9 +1069,13 @@ def run_record(token: str = "") -> int:
             int(settings["threads"]),
             str(settings["language"]),
         )
-        if text and _paste_allowed(take_dir):
-            paste_wayland(text)
-            print(text, flush=True)
+        if text and take_dir is not None and (take_dir / "cancel").is_file():
+            print("cancelled not pasted", flush=True)
+        elif text and _paste_allowed(take_dir):
+            if deliver_transcript(text):
+                print(text, flush=True)
+            else:
+                print("cancelled not pasted", flush=True)
         elif text:
             print("stale take not pasted", flush=True)
         else:
@@ -1013,6 +1089,7 @@ def run_record(token: str = "") -> int:
         Path(str(wav.with_suffix("")) + ".txt").unlink(missing_ok=True)
         _clear_pidfile(TAKE_PID, os.getpid())
         _clear_pidfile(RECORDING_PID, os.getpid())
+        # Do not unlink RUNTIME_DIR/cancel. A newer take may own that marker.
         if take_dir is not None:
             shutil.rmtree(take_dir, ignore_errors=True)
         else:
@@ -1139,6 +1216,8 @@ class _RecordingPill:
         self._last = None
         self._cursor_frame = None
         self._cursor_cache = None
+        self._layer_xy = None
+        self._motion_global = None
         self._retry_at = 0.0
         self._max_slot = 0
         self._stride = 0
@@ -1158,6 +1237,8 @@ class _RecordingPill:
         self._up = False
         self._logical = (0, 0)
         self._place = None
+        self._layer_xy = None
+        self._motion_global = None
         self._input_sent = None
         self._live = False
         self._acked_serial = None
@@ -1249,6 +1330,8 @@ class _RecordingPill:
         self._buffer_keep = []
         self._events = []
         self._ptr_local = None
+        self._layer_xy = None
+        self._motion_global = None
         self._release_memory()
         if display and lib is not None:
             lib.wl_display_disconnect(display)
@@ -1572,10 +1655,17 @@ class _RecordingPill:
         self.model.advance(now, dt, recording, take)
         events = self._events
         self._events = []
+        if any(pressed for pressed, _local, _global in events):
+            self._motion_global = None
         self.model.buttons(events, now)
         self.model.layout()
-        global_pos = self._cursor_global() if self.model.visible else None
-        local = self._surface_local(self.model.geom, global_pos)
+        if self.model._press_kind == "card":
+            # Motion already moved the card. A socket poll here would lag it back.
+            global_pos = self._motion_global
+            local = self._ptr_local
+        else:
+            global_pos = self._cursor_global() if self.model.visible else None
+            local = self._surface_local(self.model.geom, global_pos)
         self.model.pointer(local, global_pos, now)
         pres = self.model.layout()
         if pres.get("visible"):
@@ -1717,6 +1807,7 @@ class _RecordingPill:
         else:
             anchor = ANCHOR_TOP | ANCHOR_LEFT
             margins = (int(pres["y"]), 0, 0, int(pres["x"]))
+        self._layer_xy = (int(pres["x"]), int(pres["y"]))
         place = (width, height, anchor, margins)
         if self.layer is None:
             self._create_layer(width, height, anchor, margins)
@@ -1962,6 +2053,26 @@ class _RecordingPill:
             raise RuntimeError("get_pointer failed")
         self._listen_pointer()
 
+    def _drag_origin(self):
+        if self._layer_xy is not None:
+            return self._layer_xy
+        if self.model._press_origin is not None:
+            return self.model._press_origin
+        return self.model._card_top_left()
+
+    def _pointer_motion(self, local) -> None:
+        """Surface-local move. A held card updates before this returns. No Hyprland socket."""
+        self._ptr_local = (float(local[0]), float(local[1]))
+        if self._events:
+            pending = self._events
+            self._events = []
+            self.model.buttons(pending, time.monotonic())
+        if self.model._press_kind != "card":
+            return
+        global_pos = drag_global(self._drag_origin(), self._ptr_local)
+        self._motion_global = global_pos
+        self.model.pointer(self._ptr_local, global_pos, time.monotonic())
+
     def _listen_pointer(self) -> None:
         enter_t = ctypes.CFUNCTYPE(
             None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32
@@ -1984,12 +2095,21 @@ class _RecordingPill:
             self._ptr_local = None
 
         def on_motion(_data, _pointer, _time, x, y):
-            self._ptr_local = (x / 256.0, y / 256.0)
+            self._pointer_motion((x / 256.0, y / 256.0))
 
         def on_button(_data, _pointer, _serial, _time, button, state):
             if int(button) != BTN_LEFT:
                 return
-            self._events.append((int(state) == 1, self._ptr_local, self._read_cursor()))
+            local = self._ptr_local
+            pressed = int(state) == 1
+            if pressed:
+                self._motion_global = None
+            global_pos = None
+            if local is not None and self._layer_xy is not None:
+                global_pos = drag_global(self._layer_xy, local)
+            if global_pos is None:
+                global_pos = self._read_cursor()
+            self._events.append((pressed, local, global_pos))
 
         def on_ignore(*_args):
             return None
@@ -2107,8 +2227,7 @@ def run_tray() -> int:
     shown = {"recording": None}
 
     def poll() -> None:
-        take = take_running() is not None
-        recording = recorder_running() is not None
+        recording, take = frame_flags()
         if shown["recording"] != take:
             shown["recording"] = take
             tray.setIcon(recording_icon if take else idle_icon)
@@ -2371,7 +2490,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--meeting", action="store_true")
     parser.add_argument("--record", action="store_true")
     parser.add_argument("--take", default="")
-    parser.add_argument("command", nargs="?", choices=("toggle", "hold-start", "hold-stop"))
+    parser.add_argument("command", nargs="?", choices=("toggle", "hold-start", "hold-stop", "cancel"))
     args = parser.parse_args(argv)
     if args.meeting:
         print("meeting mode is not in this build", file=sys.stderr)
@@ -2386,6 +2505,8 @@ def main(argv: list[str]) -> int:
         return cmd_hold_start()
     if args.command == "hold-stop":
         return cmd_hold_stop()
+    if args.command == "cancel":
+        return cmd_cancel()
     return run_tray()
 
 
