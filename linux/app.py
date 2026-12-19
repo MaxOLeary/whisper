@@ -52,6 +52,7 @@ LEVEL_PATH = RUNTIME_DIR / "level"
 RECORDING_PID = RUNTIME_DIR / "recording.pid"
 RECORDER_LOCK = RUNTIME_DIR / "recorder.lock"
 CANCEL_PATH = RUNTIME_DIR / "cancel"
+PAUSED_PLAYBACK = RUNTIME_DIR / "paused-playback"
 IDLE_ICON = Path.home() / ".local/share/icons/hicolor/256x256/apps/whisper.png"
 RECORDING_ICON = Path.home() / ".local/share/icons/hicolor/256x256/apps/whisper-recording.png"
 ICON_SOURCE = REPO / "icon" / "icon-1024.png"
@@ -938,6 +939,66 @@ def _paste_allowed(take_dir: Path | None) -> bool:
     return _with_recorder_lock(action)
 
 
+def _mpc(command: str) -> str | None:
+    """Run mpc from PATH. None means it is missing, timed out, or failed."""
+    import subprocess
+
+    try:
+        proc = subprocess.run(
+            ["mpc", command],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            stdin=subprocess.DEVNULL,
+            timeout=2,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    return f"{proc.stdout or ''}{proc.stderr or ''}"
+
+
+def pause_for_dictation() -> None:
+    """Pause a playing song. A failure does not raise or write the marker."""
+    try:
+        status = _mpc("status")
+        if status is None:
+            return
+        if "[playing]" in status:
+            if _mpc("pause") is None:
+                return
+            PAUSED_PLAYBACK.write_text("paused\n", encoding="utf-8")
+            return
+        if _take_is_live():
+            return
+        PAUSED_PLAYBACK.unlink(missing_ok=True)
+    except Exception:
+        return
+
+
+def resume_after_dictation() -> None:
+    """Resume only a song this take paused. A failure leaves the marker."""
+    try:
+        if not PAUSED_PLAYBACK.exists():
+            return
+        if _take_is_live():
+            return
+        status = _mpc("status")
+        if status is None:
+            return
+        if "[paused]" not in status:
+            PAUSED_PLAYBACK.unlink(missing_ok=True)
+            return
+        if _mpc("play") is None:
+            return
+        PAUSED_PLAYBACK.unlink(missing_ok=True)
+    except Exception:
+        return
+
+
 def _start_recorder() -> int:
     """Start one recorder. A second call while the mic is open does not spawn."""
     import subprocess
@@ -973,6 +1034,7 @@ def _start_recorder() -> int:
             raise
         finally:
             log.close()
+        pause_for_dictation()
         return 0
 
     return _with_recorder_lock(action)
@@ -1095,6 +1157,7 @@ def run_record(token: str = "") -> int:
         else:
             TAKE_STOP.unlink(missing_ok=True)
         publish_level(0.0)
+        resume_after_dictation()
 
 
 def _recording_pixmap(idle):
