@@ -18,8 +18,14 @@ SHIP=0
 # FluidAudio's objects stay cached.
 find .build/arm64-apple-macosx/release/Whisper.build -name '*.o' -delete 2>/dev/null || true
 
-swift build -c release --product Whisper --arch arm64
-REL="$(swift build -c release --arch arm64 --show-bin-path)"
+SDK_ARGS=()
+if [ -z "${SDKROOT:-}" ] && [ -d "/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk" ] \
+   && [ ! -e "/Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/libSwiftUIMacros.dylib" ]; then
+    SDK_ARGS=(--sdk /Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk)
+fi
+
+swift build "${SDK_ARGS[@]}" -c release --product Whisper --arch arm64
+REL="$(swift build "${SDK_ARGS[@]}" -c release --arch arm64 --show-bin-path)"
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS"

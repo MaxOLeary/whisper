@@ -1,12 +1,16 @@
+import AppKit
 import CoreAudio
 import AudioToolbox
 import Foundation
 
-/// Turns the Mac's output down while you dictate, so music from the speakers
-/// doesn't land in the take. `musicDuringTake` in config.json: "lower" drops
-/// the volume to 30%, "mute" mutes, anything else leaves it alone. Wired
-/// headphones are skipped (the mic can't hear them). Only what we changed is
-/// put back, on the same device we changed it on.
+/// Keeps whatever is playing out of the take. `musicDuringTake` in config.json:
+/// "pause" (the default) pauses the current player and mutes the speakers if
+/// needed, "mute" mutes the speakers, "lower" drops the volume to 30%, "off"
+/// leaves playback alone. Pause uses Core Audio to see who is actually
+/// outputting sound, then the play/pause media key, which reaches browsers
+/// that ignore Now Playing commands. Speakers still mute so a missed pause
+/// cannot leak into the take. Wired headphones skip the volume change. Only
+/// what we changed is put back.
 enum Ducker {
     static let lowerFactor: Float32 = 0.3
 
@@ -18,9 +22,101 @@ enum Ducker {
         var unmute: Bool       // true when we muted it
     }
     private static let key = "duckerSaved"
+    private static let pauseKey = "duckerPausedMedia"
     private static var saved: Saved?
+    private static var pausedMedia = false
 
     static func duck(_ mode: String) {
+        guard mode == "lower" || mode == "mute" || mode == "pause" else { return }
+
+        if mode == "pause" || mode == "mute" {
+            pausePlayingMedia()
+        }
+        // Mute right away on pause too: browser media keys are unreliable, and
+        // even a short leak of music lands in the take.
+        duckVolume(mode == "pause" ? "mute" : mode)
+    }
+
+    static func restore() {
+        restoreVolume()
+        resumePausedMedia()
+    }
+
+    // MARK: Pause whatever is playing
+
+    /// True when some process other than Whisper is sending audio to an output.
+    static func othersArePlaying() -> Bool {
+        let me = pid_t(ProcessInfo.processInfo.processIdentifier)
+        var listAddr = addr(kAudioHardwarePropertyProcessObjectList)
+        var size: UInt32 = 0
+        let sys = AudioObjectID(kAudioObjectSystemObject)
+        guard AudioObjectGetPropertyDataSize(sys, &listAddr, 0, nil, &size) == noErr, size > 0 else {
+            return deviceIsRunningSomewhere()
+        }
+        let count = Int(size) / MemoryLayout<AudioObjectID>.size
+        var ids = [AudioObjectID](repeating: 0, count: count)
+        let st = ids.withUnsafeMutableBytes { buf -> OSStatus in
+            guard let base = buf.baseAddress else { return -1 }
+            return AudioObjectGetPropertyData(sys, &listAddr, 0, nil, &size, base)
+        }
+        guard st == noErr else { return deviceIsRunningSomewhere() }
+        for id in ids {
+            let pid = get(id, addr(kAudioProcessPropertyPID), pid_t(0)) ?? -1
+            if pid == me { continue }
+            if get(id, addr(kAudioProcessPropertyIsRunningOutput), UInt32(0)) == 1 { return true }
+        }
+        return false
+    }
+
+    private static func pausePlayingMedia() {
+        guard !pausedMedia, othersArePlaying() else { return }
+        postPlayPause()
+        pausedMedia = true
+        UserDefaults.standard.set(true, forKey: pauseKey)
+        NSLog("Whisper: paused playback for this take")
+    }
+
+    private static func resumePausedMedia() {
+        let shouldResume = pausedMedia || UserDefaults.standard.bool(forKey: pauseKey)
+        pausedMedia = false
+        UserDefaults.standard.removeObject(forKey: pauseKey)
+        guard shouldResume else { return }
+        // Don't toggle if the user already started playback again mid-take.
+        guard !othersArePlaying() else { return }
+        postPlayPause()
+        NSLog("Whisper: resumed playback after the take")
+    }
+
+    /// Same HID play/pause tap the keyboard sends. MediaRemote commands miss
+    /// Chromium and other browsers; this key does not.
+    private static func postPlayPause() {
+        func post(_ down: Bool) {
+            let flags = NSEvent.ModifierFlags(rawValue: UInt(down ? 0xa00 : 0xb00))
+            let data1 = Int((16 << 16) | ((down ? 0xa : 0xb) << 8))
+            guard let ev = NSEvent.otherEvent(with: .systemDefined,
+                                              location: .zero,
+                                              modifierFlags: flags,
+                                              timestamp: 0,
+                                              windowNumber: 0,
+                                              context: nil,
+                                              subtype: 8,
+                                              data1: data1,
+                                              data2: -1) else { return }
+            ev.cgEvent?.post(tap: .cghidEventTap)
+            ev.cgEvent?.post(tap: .cgSessionEventTap)
+        }
+        post(true)
+        post(false)
+    }
+
+    private static func deviceIsRunningSomewhere() -> Bool {
+        guard let dev = defaultOutput() else { return false }
+        return get(dev, addr(kAudioDevicePropertyDeviceIsRunningSomewhere), UInt32(0)) == 1
+    }
+
+    // MARK: Volume
+
+    private static func duckVolume(_ mode: String) {
         guard saved == nil, mode == "lower" || mode == "mute",
               let dev = defaultOutput(), !isWiredHeadphones(dev), let uid = uid(of: dev) else { return }
         if mute(of: dev) == true { return }   // already silent, nothing to do
@@ -36,7 +132,7 @@ enum Ducker {
         if let data = try? JSONEncoder().encode(s) { UserDefaults.standard.set(data, forKey: key) }
     }
 
-    static func restore() {
+    private static func restoreVolume() {
         let s = saved ?? UserDefaults.standard.data(forKey: key).flatMap { try? JSONDecoder().decode(Saved.self, from: $0) }
         saved = nil
         UserDefaults.standard.removeObject(forKey: key)

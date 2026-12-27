@@ -36,7 +36,7 @@ struct Config: Codable {
     var parakeetModel: String?   // folder under models/; nil = best installed build
     var hotwordsScore: Double?   // set (e.g. 1) to turn on vocabulary.txt hotwords; nil = off
     var meetingNotesDir: String? // Meeting notes folder; nil = ~/Debrief
-    var musicDuringTake: String? // "lower" / "mute" turns the speakers down while dictating; nil = off
+    var musicDuringTake: String? // "pause" / "lower" / "mute" while dictating; nil = pause; "off" = keep playing
     var pasteLastHotkey: String? // nil or blank = ropt+p
 
     static let dir = FileManager.default.homeDirectoryForCurrentUser
@@ -390,7 +390,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let c = Hotkey.parse(cfg.cleanupHotkey) else { fatal("Bad cleanupHotkey in config.json: \(cfg.cleanupHotkey)") }
         recordHK = r; cleanupHK = c
         pasteLastHK = Hotkey.parse(cfg.pasteLastChord) ?? Hotkey.parse("ropt+p")
-        Ducker.restore()   // last run quit mid-take with the speakers turned down
+        Ducker.restore()   // last run quit mid-take with playback paused or speakers down
 
         // Transcripts are private: owner-only dir, and log() keeps files 600.
         try? FileManager.default.createDirectory(at: App.dictationDir, withIntermediateDirectories: true)
@@ -768,10 +768,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         state = .recording(mode)
-        // Tink at full volume, then turn the speakers down so music doesn't
-        // land in the take. Not in meetings: that would mute the call.
+        // Tink at full volume, then pause or turn down whatever is playing so
+        // it doesn't land in the take. Not in meetings: that would hit the call.
         let tink = playTakeSound(Config.soundName(cfg.startSound, fallback: "Tink"))
-        if !meetingActive, let duck = cfg.musicDuringTake {
+        let duck = cfg.musicDuringTake ?? "pause"
+        if !meetingActive, duck != "off" {
             DispatchQueue.main.asyncAfter(deadline: .now() + tink) {
                 guard self.takeGen == gen, case .recording = self.state else { return }
                 Ducker.duck(duck)
@@ -832,7 +833,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func stopRecording(shouldPaste: Bool = true) {
         guard case .recording(let mode) = state else { return }
         state = .transcribing
-        Ducker.restore()   // volume back first, so the Pop plays at full volume
+        Ducker.restore()   // playback and volume back first, so the Pop plays clean
         playTakeSound(Config.soundName(cfg.stopSound, fallback: "Pop"))
         let samples = capture.stop()
         let gen = take?.gen ?? takeGen
@@ -1464,7 +1465,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         store.sounds = cfg.sounds
         store.startSound = Config.soundName(cfg.startSound, fallback: "Tink")
         store.stopSound = Config.soundName(cfg.stopSound, fallback: "Pop")
-        store.musicDuringTake = cfg.musicDuringTake ?? "off"
+        store.musicDuringTake = cfg.musicDuringTake ?? "pause"
         store.engineName = cfg.engineName
         store.modelMissing = cfg.engineName == "whisper" && !FileManager.default.fileExists(atPath: cfg.modelPath)
     }
