@@ -6,11 +6,11 @@ import Foundation
 /// Keeps whatever is playing out of the take. `musicDuringTake` in config.json:
 /// "pause" (the default) pauses the current player and mutes the speakers if
 /// needed, "mute" mutes the speakers, "lower" drops the volume to 30%, "off"
-/// leaves playback alone. Pause uses Core Audio to see who is actually
-/// outputting sound, then the play/pause media key, which reaches browsers
-/// that ignore Now Playing commands. Speakers still mute so a missed pause
-/// cannot leak into the take. Wired headphones skip the volume change. Only
-/// what we changed is put back.
+/// leaves playback alone. A browser can keep an output stream open while the
+/// song is paused, so play/pause is sent only when another app is actually
+/// producing sound. Speakers still mute so a missed pause cannot leak into
+/// the take. Wired headphones skip the volume change. Only what we changed
+/// is put back.
 enum Ducker {
     static let lowerFactor: Float32 = 0.3
 
@@ -29,12 +29,13 @@ enum Ducker {
     static func duck(_ mode: String) {
         guard mode == "lower" || mode == "mute" || mode == "pause" else { return }
 
+        // Mute right away on pause too: browser media keys are unreliable, and
+        // even a short leak of music lands in the take. The process tap still
+        // hears the other app while the speakers are muted.
+        duckVolume(mode == "pause" ? "mute" : mode)
         if mode == "pause" || mode == "mute" {
             pausePlayingMedia()
         }
-        // Mute right away on pause too: browser media keys are unreliable, and
-        // even a short leak of music lands in the take.
-        duckVolume(mode == "pause" ? "mute" : mode)
     }
 
     static func restore() {
@@ -44,32 +45,16 @@ enum Ducker {
 
     // MARK: Pause whatever is playing
 
-    /// True when some process other than Whisper is sending audio to an output.
-    static func othersArePlaying() -> Bool {
-        let me = pid_t(ProcessInfo.processInfo.processIdentifier)
-        var listAddr = addr(kAudioHardwarePropertyProcessObjectList)
-        var size: UInt32 = 0
-        let sys = AudioObjectID(kAudioObjectSystemObject)
-        guard AudioObjectGetPropertyDataSize(sys, &listAddr, 0, nil, &size) == noErr, size > 0 else {
-            return deviceIsRunningSomewhere()
-        }
-        let count = Int(size) / MemoryLayout<AudioObjectID>.size
-        var ids = [AudioObjectID](repeating: 0, count: count)
-        let st = ids.withUnsafeMutableBytes { buf -> OSStatus in
-            guard let base = buf.baseAddress else { return -1 }
-            return AudioObjectGetPropertyData(sys, &listAddr, 0, nil, &size, base)
-        }
-        guard st == noErr else { return deviceIsRunningSomewhere() }
-        for id in ids {
-            let pid = get(id, addr(kAudioProcessPropertyPID), pid_t(0)) ?? -1
-            if pid == me { continue }
-            if get(id, addr(kAudioProcessPropertyIsRunningOutput), UInt32(0)) == 1 { return true }
-        }
-        return false
-    }
+    /// Peak above this is treated as audible playback. A paused browser stream
+    /// measures 0; music on this Mac has been well above 0.4.
+    private static let audiblePeak: Float = 0.01
 
     private static func pausePlayingMedia() {
-        guard !pausedMedia, othersArePlaying() else { return }
+        guard !pausedMedia else { return }
+        guard othersAreAudible() else {
+            NSLog("Whisper: nothing audible to pause")
+            return
+        }
         postPlayPause()
         pausedMedia = true
         UserDefaults.standard.set(true, forKey: pauseKey)
@@ -81,14 +66,102 @@ enum Ducker {
         pausedMedia = false
         UserDefaults.standard.removeObject(forKey: pauseKey)
         guard shouldResume else { return }
-        // Don't toggle if the user already started playback again mid-take.
-        guard !othersArePlaying() else { return }
+        // Don't toggle if the user already started playback again mid-take,
+        // or if the pause key never actually stopped the player.
+        guard !othersAreAudible() else { return }
         postPlayPause()
         NSLog("Whisper: resumed playback after the take")
     }
 
-    /// Same HID play/pause tap the keyboard sends. MediaRemote commands miss
-    /// Chromium and other browsers; this key does not.
+    /// True only when another app is producing sound we can hear. An open but
+    /// paused output stream does not count: treating that as playing sends
+    /// play/pause and starts the song, and stopping the take can start it again.
+    private static func othersAreAudible() -> Bool {
+        guard #available(macOS 14.2, *) else { return false }
+        guard let peak = otherPlaybackPeak() else {
+            NSLog("Whisper: could not hear other apps; leaving playback alone")
+            return false
+        }
+        NSLog("Whisper: other playback peak %.4f", peak)
+        return peak > audiblePeak
+    }
+
+    /// Mix of every process except Whisper. Nil when the tap cannot be built.
+    @available(macOS 14.2, *)
+    private static func otherPlaybackPeak() -> Float? {
+        var exclude: [AudioObjectID] = []
+        if let me = ownProcessObject() { exclude.append(me) }
+        let desc = CATapDescription(stereoGlobalTapButExcludeProcesses: exclude)
+        desc.name = "Whisper playback check"
+        desc.isPrivate = true
+        desc.muteBehavior = CATapMuteBehavior.unmuted
+
+        var tapID = AudioObjectID(0)
+        guard AudioHardwareCreateProcessTap(desc, &tapID) == noErr, tapID != 0 else { return nil }
+        defer { AudioHardwareDestroyProcessTap(tapID) }
+
+        let aggDesc: [String: Any] = [
+            kAudioAggregateDeviceNameKey: "WhisperPlaybackTap",
+            kAudioAggregateDeviceUIDKey: UUID().uuidString,
+            kAudioAggregateDeviceIsPrivateKey: true,
+            kAudioAggregateDeviceTapListKey: [[kAudioSubTapUIDKey: desc.uuid.uuidString]],
+            kAudioAggregateDeviceTapAutoStartKey: true
+        ]
+        var aggID = AudioDeviceID(0)
+        guard AudioHardwareCreateAggregateDevice(aggDesc as CFDictionary, &aggID) == noErr, aggID != 0 else {
+            return nil
+        }
+        defer { AudioHardwareDestroyAggregateDevice(aggID) }
+
+        final class Peak: @unchecked Sendable {
+            var value: Float = 0
+            var calls = 0
+        }
+        let peak = Peak()
+        let callback: AudioDeviceIOProc = { _, _, input, _, _, _, client in
+            let peak = Unmanaged<Peak>.fromOpaque(client!).takeUnretainedValue()
+            peak.calls += 1
+            let buffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input))
+            for buf in buffers {
+                guard let data = buf.mData else { continue }
+                let n = Int(buf.mDataByteSize) / MemoryLayout<Float>.size
+                let samples = data.assumingMemoryBound(to: Float.self)
+                for i in 0..<n { peak.value = max(peak.value, abs(samples[i])) }
+            }
+            return noErr
+        }
+        var procID: AudioDeviceIOProcID?
+        let ctx = Unmanaged.passUnretained(peak).toOpaque()
+        guard AudioDeviceCreateIOProcID(aggID, callback, ctx, &procID) == noErr, let procID else { return nil }
+        defer { AudioDeviceDestroyIOProcID(aggID, procID) }
+        guard AudioDeviceStart(aggID, procID) == noErr else { return nil }
+        usleep(280_000)
+        AudioDeviceStop(aggID, procID)
+        guard peak.calls > 0 else { return nil }
+        return peak.value
+    }
+
+    private static func ownProcessObject() -> AudioObjectID? {
+        let me = pid_t(ProcessInfo.processInfo.processIdentifier)
+        var listAddr = addr(kAudioHardwarePropertyProcessObjectList)
+        var size: UInt32 = 0
+        let sys = AudioObjectID(kAudioObjectSystemObject)
+        guard AudioObjectGetPropertyDataSize(sys, &listAddr, 0, nil, &size) == noErr, size > 0 else { return nil }
+        let count = Int(size) / MemoryLayout<AudioObjectID>.size
+        var ids = [AudioObjectID](repeating: 0, count: count)
+        let st = ids.withUnsafeMutableBytes { buf -> OSStatus in
+            guard let base = buf.baseAddress else { return -1 }
+            return AudioObjectGetPropertyData(sys, &listAddr, 0, nil, &size, base)
+        }
+        guard st == noErr else { return nil }
+        for id in ids {
+            if get(id, addr(kAudioProcessPropertyPID), pid_t(0)) == me { return id }
+        }
+        return nil
+    }
+
+    /// Same HID play/pause tap the keyboard sends. Posted once: a second tap
+    /// can toggle the player straight back. MediaRemote commands miss browsers.
     private static func postPlayPause() {
         func post(_ down: Bool) {
             let flags = NSEvent.ModifierFlags(rawValue: UInt(down ? 0xa00 : 0xb00))
@@ -103,15 +176,9 @@ enum Ducker {
                                               data1: data1,
                                               data2: -1) else { return }
             ev.cgEvent?.post(tap: .cghidEventTap)
-            ev.cgEvent?.post(tap: .cgSessionEventTap)
         }
         post(true)
         post(false)
-    }
-
-    private static func deviceIsRunningSomewhere() -> Bool {
-        guard let dev = defaultOutput() else { return false }
-        return get(dev, addr(kAudioDevicePropertyDeviceIsRunningSomewhere), UInt32(0)) == 1
     }
 
     // MARK: Volume

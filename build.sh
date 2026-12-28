@@ -54,6 +54,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>ATSApplicationFontsPath</key>  <string>Fonts</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>Whisper records your voice while you hold the hotkey so it can transcribe it locally.</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>Whisper listens briefly to other apps so it only pauses music that is actually playing.</string>
 </dict>
 </plist>
 PLIST
