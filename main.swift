@@ -426,6 +426,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Notch pill buttons. toggleRecording already picks meeting vs dictation stop.
         panel.onToggleRecord = { [weak self] in self?.toggleRecording() }
         panel.onSettings = { [weak self] in self?.openSettings() }
+        // Footer clicks do what the painted keys do: the chord stops and
+        // pastes, Escape discards or closes.
+        panel.onFooterStop = { [weak self] in self?.clickFooterStop() }
+        panel.onFooterClose = { [weak self] in self?.clickFooterClose() }
         panel.recordHotkey = cfg.recordHotkey
         // Pill mode: the idle outline is always on screen, from launch.
         if UserDefaults.standard.bool(forKey: "panelCompact") { panel.showIdle() }
@@ -826,6 +830,36 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         capture.onChunk = nil
         capture = Capture()
         capture.onLevel = { [weak self] level in self?.panel.push(level: level) }
+    }
+
+    /// Footer Stop, Space, and the chord keycaps. Same result as tapping the
+    /// record chord: a take in progress stops and pastes, and a mic that has
+    /// not opened yet is cancelled.
+    func clickFooterStop() {
+        switch state {
+        case .opening:
+            cancelOpening()
+        case .recording:
+            stopRecording()
+        case .idle, .transcribing:
+            break
+        }
+    }
+
+    /// Footer Close and esc. Same result as Escape in the current state.
+    func clickFooterClose() {
+        switch state {
+        case .opening:
+            cancelOpening()
+        case .recording:
+            if meetingActive { cancelMeeting() }
+            else { stopRecording(shouldPaste: false) }
+        case .transcribing:
+            if meetingActive { cancelMeeting() }
+            else { panel.hide() }
+        case .idle:
+            if panel.showsResult { panel.hide() }
+        }
     }
 
     /// Second hotkey tap: stop, transcribe, paste. Esc: same, but the card

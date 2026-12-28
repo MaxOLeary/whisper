@@ -6,6 +6,19 @@ import QuartzCore
 /// What the card is currently showing.
 enum PanelState { case wave, busy }
 
+/// A footer control on the full card. Stop covers the Stop label and the
+/// record-chord keycaps. Close covers Close or Cancel and the esc keycap.
+enum FooterAction { case stop, close }
+
+/// One painted footer label or keycap, plus the larger rect that receives the click.
+struct FooterControl {
+    var drawRect: NSRect
+    var hitRect: NSRect
+    var action: FooterAction
+    var text: String
+    var keycap: Bool
+}
+
 /// Pill-mode shapes. `idle` is the liquid-glass capsule in the notch, `action`
 /// the hover bar, `rec`/`mini` the two recording sizes, `busy` transcribing
 /// in whichever of those two it interrupted.
@@ -26,7 +39,18 @@ final class WaveView: NSView {
     private var phase = 0.0                 // transcribing-spindle clock
     var footerLeft = "Whisper"
     var footerDim = false                   // transcribing dims the whole footer
-    var footerRight: [(String, String?)] = []   // (label, keycap)
+    var footerRight: [(String, String?)] = [] {  // (label, keycap)
+        didSet {
+            footerHover = nil
+            footerPress = nil
+            window?.invalidateCursorRects(for: self)
+        }
+    }
+    /// Footer control under the cursor, if any. Drawn a little brighter.
+    var footerHover: Int?
+    /// Footer control pressed on mouseDown. The click fires on mouseUp if the
+    /// pointer is still on that same control.
+    var footerPress: Int?
 
     // Card geometry: 428x120, thin bars on a 3pt pitch.
     static let inset: CGFloat = 24
@@ -174,6 +198,10 @@ final class WaveView: NSView {
     /// keeps its own click.
     override var mouseDownCanMoveWindow: Bool { false }
 
+    /// The card is a nonactivating panel, so the first click has to land on
+    /// the footer controls instead of being spent focusing the window.
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
     override func mouseDown(with event: NSEvent) {
         // The full card drags from here. The pill does not: Settings, Record,
         // and Expand are handled by the panel on mouseUp, so this has to
@@ -182,7 +210,64 @@ final class WaveView: NSView {
             super.mouseDown(with: event)
             return
         }
+        let point = convert(event.locationInWindow, from: nil)
+        if let index = footerControl(at: point) {
+            footerPress = index
+            footerHover = index
+            needsDisplay = true
+            return
+        }
         panel.dragCard(with: event)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard footerPress != nil else {
+            super.mouseDragged(with: event)
+            return
+        }
+        let point = convert(event.locationInWindow, from: nil)
+        let next = footerControl(at: point)
+        if footerHover != next {
+            footerHover = next
+            needsDisplay = true
+        }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard let pressed = footerPress else {
+            super.mouseUp(with: event)
+            return
+        }
+        footerPress = nil
+        let point = convert(event.locationInWindow, from: nil)
+        let landed = footerControl(at: point)
+        footerHover = landed
+        needsDisplay = true
+        guard landed == pressed, let panel = window as? WavePanel else { return }
+        panel.performFooter(footerControls()[pressed].action)
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        guard !compact else { return }
+        for control in footerControls() {
+            addCursorRect(control.hitRect, cursor: .pointingHand)
+        }
+    }
+
+    /// Footer control under `point`, preferring the painted rect when padded
+    /// hit boxes overlap.
+    func footerControl(at point: NSPoint) -> Int? {
+        let controls = footerControls()
+        if let painted = controls.firstIndex(where: { $0.drawRect.contains(point) }) { return painted }
+        return controls.firstIndex(where: { $0.hitRect.contains(point) })
+    }
+
+    func setFooterHover(_ point: NSPoint?) {
+        let next = point.flatMap { footerControl(at: $0) }
+        guard footerHover != next else { return }
+        footerHover = next
+        needsDisplay = true
     }
 
     override func draw(_ rect: NSRect) {
@@ -221,26 +306,68 @@ final class WaveView: NSView {
         (footerLeft as NSString).draw(at: NSPoint(x: footer.minX + 38, y: footer.midY - 8),
                                       withAttributes: [.font: font, .foregroundColor: dim])
 
-        // Right side, e.g. "Stop [⌘][⌥][Space]  Cancel [esc]", laid out right-to-left.
+        // Right side, e.g. "Stop [⌘][⌥][Space]  Cancel [esc]". Layout lives in
+        // footerControls so the click targets stay on the painted labels.
+        let capFont = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        for (index, control) in footerControls().enumerated() {
+            let lit = footerHover == index || footerPress == index
+            if control.keycap {
+                let fill: CGFloat = lit ? 0.24 : 0.13
+                NSColor(calibratedWhite: 1, alpha: fill).setFill()
+                NSBezierPath(roundedRect: control.drawRect, xRadius: 5, yRadius: 5).fill()
+                let color = lit ? NSColor(calibratedWhite: 1, alpha: footerDim ? 0.75 : 1) : bright
+                (control.text as NSString).draw(at: NSPoint(x: control.drawRect.minX + 7, y: control.drawRect.midY - 7.5),
+                                               withAttributes: [.font: capFont, .foregroundColor: color])
+            } else {
+                let color = lit ? NSColor(calibratedWhite: 1, alpha: footerDim ? 0.5 : 0.85) : dim
+                (control.text as NSString).draw(at: NSPoint(x: control.drawRect.minX, y: control.drawRect.midY - 8),
+                                               withAttributes: [.font: font, .foregroundColor: color])
+            }
+        }
+    }
+
+    /// Painted footer labels and keycaps, laid out right to left. Hit rects
+    /// are padded so Space, Option, and esc are easy to click.
+    func footerControls() -> [FooterControl] {
+        guard !compact, !footerRight.isEmpty else { return [] }
+        let footer = NSRect(x: 10, y: 2, width: bounds.width - 20, height: Self.footerH - 4)
+        let font = NSFont.systemFont(ofSize: 13, weight: .medium)
+        let capFont = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        var controls: [FooterControl] = []
         var x = footer.maxX - 14
         for (label, cap) in footerRight.reversed() {
+            let action = footerAction(label: label, cap: cap)
             if let cap = cap {
-                let capFont = NSFont.systemFont(ofSize: 12, weight: .semibold)
                 let w = (cap as NSString).size(withAttributes: [.font: capFont]).width + 14
                 let capRect = NSRect(x: x - w, y: footer.midY - 10, width: w, height: 20)
-                NSColor(calibratedWhite: 1, alpha: 0.13).setFill()
-                NSBezierPath(roundedRect: capRect, xRadius: 5, yRadius: 5).fill()
-                (cap as NSString).draw(at: NSPoint(x: capRect.minX + 7, y: capRect.midY - 7.5),
-                                       withAttributes: [.font: capFont, .foregroundColor: bright])
+                controls.append(FooterControl(
+                    drawRect: capRect,
+                    hitRect: capRect.insetBy(dx: -4, dy: -8),
+                    action: action,
+                    text: cap,
+                    keycap: true))
                 x = capRect.minX - 5
             }
             if !label.isEmpty {
                 let w = (label as NSString).size(withAttributes: [.font: font]).width
-                (label as NSString).draw(at: NSPoint(x: x - w, y: footer.midY - 8),
-                                         withAttributes: [.font: font, .foregroundColor: dim])
+                let labelRect = NSRect(x: x - w, y: footer.midY - 10, width: w, height: 20)
+                controls.append(FooterControl(
+                    drawRect: labelRect,
+                    hitRect: labelRect.insetBy(dx: -6, dy: -8),
+                    action: action,
+                    text: label,
+                    keycap: false))
                 x -= w + 18
             }
         }
+        return controls
+    }
+
+    /// esc, Close, and Cancel do what Escape does. Everything else on the
+    /// right side of the footer is the stop chord.
+    private func footerAction(label: String, cap: String?) -> FooterAction {
+        if cap == "esc" || label == "Close" || label == "Cancel" { return .close }
+        return .stop
     }
 
     /// Thin bars mirrored around the centerline; quiet bars collapse to dots,
@@ -891,6 +1018,16 @@ final class WavePanel: NSPanel {
     // and the rec disc (Stop) are one toggle; the app decides what stop means.
     var onToggleRecord: (() -> Void)?
     var onSettings: (() -> Void)?
+    /// Full-card footer. Stop matches the record chord. Close matches Escape.
+    var onFooterStop: (() -> Void)?
+    var onFooterClose: (() -> Void)?
+
+    func performFooter(_ action: FooterAction) {
+        switch action {
+        case .stop: onFooterStop?()
+        case .close: onFooterClose?()
+        }
+    }
     /// Shown in the Record hint ("Record  ⌥ Space"); main.swift keeps it current.
     var recordHotkey = ""
     /// Dictation: the card is carried to each desktop as the user switches.
@@ -1443,6 +1580,7 @@ final class WavePanel: NSPanel {
     // area is the whole window, so mouseMoved does the capsule test); the
     // hover watch closes it. Recording states ignore the cursor.
     override func mouseExited(with event: NSEvent) {
+        if !compact { wave.setFooterHover(nil) }
         guard compact, !morphing, wave.pill == .action else { return }
         // The hover watch closes the bar after a short grace; an exit event
         // alone should not slam it shut. Just drop the highlight.
@@ -1450,8 +1588,11 @@ final class WavePanel: NSPanel {
     }
 
     override func mouseMoved(with event: NSEvent) {
-        guard compact else { return }
         let p = wave.convert(event.locationInWindow, from: nil)
+        if !compact {
+            wave.setFooterHover(p)
+            return
+        }
         if wave.pill == .idle {
             if !morphing, wave.hitRect.contains(p) { setPill(.action, animated: true) }
             return
